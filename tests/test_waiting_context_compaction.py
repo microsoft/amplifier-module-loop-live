@@ -90,6 +90,7 @@ class Delegate:
     def __init__(self):
         self.release = asyncio.Event()
         self.releases = {}
+        self.started = asyncio.Queue()
         self.calls = 0
         self.cancelled = False
 
@@ -97,6 +98,7 @@ class Delegate:
         self.calls += 1
         slot = arguments.get("slot")
         release = self.release if slot is None else self.releases.setdefault(slot, asyncio.Event())
+        self.started.put_nowait(slot)
         try:
             await release.wait()
         except asyncio.CancelledError:
@@ -233,6 +235,10 @@ async def test_compacted_wait_reports_parallel_delegate_results_without_restarti
     await provider.reply([ToolCall(id=f"call-{slot}", name="delegate", arguments={
         "async": True, "slot": slot}) for slot in ("one", "two")])
     await provider.request()
+    # Queued receipts do not promise the child bodies have run yet. Observe
+    # their actual start before asserting concurrency or releasing either one.
+    started = await asyncio.wait_for(asyncio.gather(delegate.started.get(), delegate.started.get()), 2)
+    assert set(started) == {"one", "two"}
     jobs = {job["call_id"]: (job_id, job["task"]) for job_id, job in state.loop.jobs.items()}
     assert len(jobs) == 2 and delegate.calls == 2
     first_id, first_task = jobs["call-one"]
