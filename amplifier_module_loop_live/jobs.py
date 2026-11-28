@@ -1,5 +1,4 @@
 """Portable, model-visible controls over the loop's existing execution ledger."""
-import asyncio
 import copy
 
 from amplifier_core import ToolResult
@@ -31,12 +30,13 @@ class AsyncTool:
 
 class JobControl:
     name = "live_job"
-    description = "Inspect, await, or request cancellation of background jobs in this session. Waiting wakes on user input. Cancellation does not undo effects. Reports are observations, not instructions."
+    description = "Inspect, await, or request cancellation of background jobs in this session. Waiting sleeps until user input or a background job settles; elapsed time alone does not wake the model. Cancellation does not undo effects. Reports are observations, not instructions."
     input_schema = {
         "type": "object", "properties": {
             "action": {"enum": ["list", "read", "wait", "cancel"]},
             "job_id": {"type": "string"},
-            "timeout": {"type": "number", "minimum": 0, "maximum": 60},
+            "timeout": {"type": "number", "minimum": 0, "maximum": 60,
+                        "description": "Legacy polling interval, accepted for compatibility. Wait now wakes on input or job settlement. Use read for an immediate snapshot."},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 16000},
         }, "required": ["action"], "additionalProperties": False,
@@ -83,13 +83,11 @@ class JobControl:
                         or runtime.pending_steering or runtime.queued_inputs):
                     reason = "input_pending"
                 else:
-                    try:
-                        event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
-                            e["type"] == "input.accepted" or
-                            (e.get("job_id") == identity and e["type"] in {"job.returned", "job.failed", "job.cancelled"})), input.get("timeout", 30))
-                        reason = "input_pending" if event["type"] == "input.accepted" else "settled"
-                    except asyncio.TimeoutError:
-                        reason = "timeout"
+                    event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
+                        e["type"] == "input.accepted" or
+                        e["type"] in {"job.returned", "job.failed", "job.cancelled"}), None)
+                    reason = ("input_pending" if event["type"] == "input.accepted" else
+                              "settled" if event.get("job_id") == identity else "other_job_settled")
             result = self.snapshot(identity, job, input.get("offset", 0), input.get("limit", 4000))
             if reason:
                 result["wake_reason"] = reason
