@@ -547,15 +547,15 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             disposition="manager_turn_finished")
                     elif kind == "bundle_job":
                         await self._job_returned(*value, deliver=True)
-                    elif kind == "child_event":
-                        self.pending.append(Input("service",json.dumps(value),source="amplifier-child-lifecycle",
-                                                  activation=captured))
-                        self.steer(_WAKE);idle=False
-                    elif kind == "child_report":
-                        self.pending.append(Input("service",json.dumps(value),source="amplifier-child",
-                                                  activation=captured))
+                    elif kind in {"child_event", "child_report"}:
+                        command = Input("service", json.dumps(value),
+                            source="amplifier-child-lifecycle" if kind == "child_event" else "amplifier-child",
+                            activation=captured)
+                        self.pending.append(command)
                         self.steer(_WAKE)
-                        idle=False
+                        idle = False
+                        await runtime.emit("input.queued", input_id=command.id,
+                            source=command.source, delivery="request_boundary")
                 finally:
                     if activation and activation_token is not None:
                         activation.reset(activation_token)
