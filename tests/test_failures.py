@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from amplifier_core import HookResult
 from amplifier_core.llm_errors import AuthenticationError, ContextLengthError, LLMTimeoutError
-from amplifier_module_loop_live.failures import ManagerTurnError, turn_failure
+from amplifier_module_loop_live.failures import CONTEXT_ERROR_CODES, ManagerTurnError, turn_failure
 from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
 from amplifier_module_loop_live.runtime import Runtime
 
@@ -97,7 +97,7 @@ def test_compaction_failure_preserves_bounded_code_without_optional_dependency(c
     assert failure['error_category'] == 'context_compaction'
     assert failure['error_stage'] == 'context_preparation'
     assert failure['error_type'] == 'CompactionError'
-    assert failure.get('error_code') == (code if isinstance(code, str) and code != 'private payload' else None)
+    assert failure.get('error_code') == (code if type(code) is str and code in CONTEXT_ERROR_CODES else None)
     assert 'secret' not in json.dumps(failure)
     assert 'private payload' not in json.dumps(failure)
     assert failure['retryable'] is False
@@ -205,6 +205,68 @@ def test_loaded_real_context_error_when_available(monkeypatch):
     assert result['error_code'] == 'model_transition_required'
     assert result['error_category'] == 'context_compaction'
     assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('code', sorted(CONTEXT_ERROR_CODES))
+def test_every_closed_context_code_is_forwarded(code):
+    error = CompactionError('PRIVATE')
+    error.code = code
+    result = turn_failure(error)
+    assert result['error_code'] == code
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('code', [
+    'native_input_oversized', 'native_checkpoint_invalid', 'native_no_reduction',
+    'native_measurement_unavailable', 'native_compaction_failed', 'disabled',
+    'request_context_unavailable', 'invalid_native_contract', 'authoritative_measurement_unavailable',
+    'summary_output_limit', 'summary_empty', 'previous_failure', 'summary_failed', 'native_failed',
+    'native_recovery_required_context_oversized', 'checkpoint_persist_failed',
+    *[code for code, _ in SUMMARY_PAUSE_MESSAGES]])
+def test_all_eighteen_old_payloads_stay_word_for_word(code):
+    messages = dict(SUMMARY_PAUSE_MESSAGES)
+    assert turn_failure(compaction_pause(code)) == {
+        'error_code': code, 'error_type': 'CompactionError', 'error_category': 'context_compaction',
+        'error_stage': 'context_preparation',
+        'error_message': messages.get(code, 'Context compaction failed. Original history is preserved; repair context preparation before continuing.'),
+        'effects': 'not_rolled_back', 'replayed': False, 'retryable': False}
+
+
+async def test_real_context_wrapped_foreign_code_never_reaches_generation_failed(monkeypatch):
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    context_module = pytest.importorskip('amplifier_module_context_managed.boundary')
+    monkeypatch.setitem(sys.modules, 'amplifier_module_context_managed.errors',
+                        SimpleNamespace(CompactionError=context_module.CompactionError))
+    manager = context_module.BoundaryContextManager({
+        'max_tokens': 10000, 'summarize_trigger': .01, 'summary_max_source_chars': 1200})
+    await manager.set_messages([
+        {'role': 'user', 'content': 'Preserve evidence.'},
+        {'role': 'assistant', 'content': 'x' * 4000},
+        {'role': 'user', 'content': 'Recent input.'},
+        {'role': 'assistant', 'content': 'Recent response.'},
+        {'role': 'user', 'content': 'Continue.'}])
+    async def complete(request):
+        error = RuntimeError('PRIVATE service body')
+        error.code = 'private_customer_meridian'
+        raise error
+    with pytest.raises(context_module.CompactionError) as wrapped:
+        await manager._prepare(SimpleNamespace(complete=complete), None, [])
+    assert wrapped.value.code == 'private_customer_meridian'  # The real copy path.
+    runtime = Runtime()
+    loop = BundleLiveOrchestrator({})
+    loop._execute_guarded_goal = AsyncMock(side_effect=wrapped.value)
+    capabilities = {'live.runtime': runtime}
+    coordinator = SimpleNamespace(get_capability=capabilities.get,
+        register_capability=capabilities.__setitem__, config={})
+    mount_inventory(coordinator)
+    hooks = SimpleNamespace(register=lambda *a, **kw: None, emit=AsyncMock(return_value=HookResult()))
+    with pytest.raises(ManagerTurnError):
+        await asyncio.wait_for(loop.execute('Read-only check', SimpleNamespace(get_messages=AsyncMock(return_value=[])),
+            {'fixture': SimpleNamespace(name='fixture', config={})}, {}, hooks, coordinator), 3)
+    failed, = [event for event in runtime.events if event['type'] == 'generation.failed']
+    assert 'error_code' not in failed
+    assert 'private_customer_meridian' not in json.dumps(failed)
+    assert 'PRIVATE' not in json.dumps(failed)
 
 
 @pytest.mark.parametrize('code,message', SUMMARY_PAUSE_MESSAGES)

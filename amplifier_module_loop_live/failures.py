@@ -15,6 +15,35 @@ from amplifier_core.llm_errors import (
 )
 
 
+# Only developer-authored words may leave the context exception boundary.
+# Context can copy a backend exception's code; a valid-looking word is not proof.
+CONTEXT_ERROR_CODES = frozenset({
+    "authoritative_measurement_unavailable", "checkpoint_persist_failed",
+    "checkpoint_retention_incompatible", "disabled", "invalid_native_contract",
+    "model_transition_required", "native_checkpoint_invalid", "native_compaction_failed",
+    "native_failed", "native_input_oversized", "native_measurement_unavailable",
+    "native_no_reduction", "native_recovery_required_context_oversized",
+    "ordinary_compaction_deferred", "ordinary_pressure_unavailable", "previous_failure",
+    "recovery_arguments_invalid", "recovery_candidate_invalid", "recovery_checkpoint_rejected",
+    "recovery_command_changed", "recovery_contract_changed", "recovery_contract_unavailable",
+    "recovery_evidence_required", "recovery_guard_unavailable", "recovery_identity_changed",
+    "recovery_identity_unavailable", "recovery_install_unconfirmed", "recovery_interrupted",
+    "recovery_journal_unavailable", "recovery_no_eligible_work", "recovery_outcome_unknown",
+    "recovery_preparation_failed", "recovery_request_changed", "recovery_retention_changed",
+    "recovery_save_unconfirmed", "recovery_source_changed", "recovery_source_unavailable",
+    "recovery_stop_unavailable", "recovery_unreconciled", "recovery_writer_unavailable",
+    "request_context_unavailable", "summary_archive_required", "summary_candidate_oversized",
+    "summary_empty", "summary_failed", "summary_input_oversized", "summary_no_fitting_prefix",
+    "summary_output_limit", "summary_progress_incompatible", "summary_provider_unavailable",
+    "summary_work_paused", "transition_allowance_changed", "transition_budget_exhausted",
+    "transition_budget_unavailable", "transition_call_invalid", "transition_call_unconfirmed",
+    "transition_candidate_invalid", "transition_contract_changed", "transition_input_changed",
+    "transition_intent_required", "transition_operation_unconfirmed", "transition_persistence_required",
+    "transition_source_invalid", "transition_unsupported", "uncounted_rebuild_changed",
+    "uncounted_rebuild_paused", "uncounted_rebuild_save_unconfirmed", "uncounted_rebuild_unknown",
+})
+
+
 def count_diagnostic(error):
     """Recognize an optional provider contract without importing its SDK."""
     if (type(error).__module__, type(error).__name__) not in {
@@ -97,7 +126,7 @@ def turn_failure(error, stage="manager_turn"):
     # Class names from arbitrary third-party exceptions are not trusted text.
     kind = next((cls.__name__ for cls in type(error).__mro__
                  if cls.__module__ in {"builtins", "amplifier_core.llm_errors"}), "Exception")
-    return {**({"error_code": code} if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,80}", code) else {}),
+    return {**({"error_code": code} if type(code) is str and code in CONTEXT_ERROR_CODES else {}),
             **({'count_failure': count_failure} if count_failure is not None else {}),
             "error_type": "CompactionError" if compaction else kind, "error_category": category, "error_stage": stage,
             "error_message": message, "effects": "not_rolled_back", "replayed": False,
