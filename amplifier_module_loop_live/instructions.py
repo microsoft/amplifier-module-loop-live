@@ -10,7 +10,9 @@ Eligible tools expose an async boolean. Set async=true when independent work or
 conversation can continue during the operation; async=false awaits its result.
 A queued receipt is not success. Keep its job_id and call_id, continue independent
 work, and use live_job wait when dependent on completion. Waiting can wake for user
-input. Do not repeatedly poll or resubmit pending operations. Inspect saved results
+input or another job finishing. Wait stays asleep while nothing changes. Use read
+for an immediate snapshot. Report progress when something changes; an unchanged
+job needs no repeated public update. Do not repeatedly poll or resubmit pending operations. Inspect saved results
 with live_job read; request cancellation only when appropriate and distinguish a
 cancellation request from confirmed settlement. External effects are not undone.
 Native providers may instead deliver async results on their original call_id.
