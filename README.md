@@ -58,6 +58,14 @@ approval policy, transport authentication, persistence location, and shutdown.
 a sibling of the selected job. Its legacy `timeout` argument is accepted but no
 longer causes periodic model requests. Use `live_job.read` for an immediate status
 snapshot. Stop still cancels the foreground wait through ordinary loop teardown.
+When the turn engine offers measured context maintenance, an actual wait also
+offers that quiet interval to its checkpoint scheduler, including during an
+active goal. This does not wait for compaction, cancel or restart a delegate,
+or introduce a timer wake. Already-queued input takes precedence; new input or
+a delegate result wakes the wait normally. Context keeps a paid checkpoint's
+outcome known while answering new messages, and rejects stale publication if
+its source or pending operations changed. Older engines without the optional hook
+retain the same waiting behavior.
 
 Runtime history is bounded observation, not a replay log. Saved interrupted jobs
 are evidence and are never automatically dispatched again.
