@@ -1,6 +1,7 @@
 """Bounded public turn failures; exception payloads remain private causes."""
 
 import re
+import sys
 
 from amplifier_core.llm_errors import (
     AuthenticationError,
@@ -53,10 +54,10 @@ def turn_failure(error, stage="manager_turn"):
     module = origin.tb_frame.f_globals.get("__name__", "") if origin else ""
     local_context = (module.startswith("amplifier_module_context_")
                      or module == "amplifier_module_loop_streaming")
-    try:
-        from amplifier_module_context_managed.errors import CompactionError
-    except ImportError:
-        CompactionError = None  # Context is optional for finite/custom loops.
+    try:  # A live error's class can only come from an already loaded module.
+        CompactionError = sys.modules["amplifier_module_context_managed.errors"].CompactionError
+    except Exception:
+        CompactionError = None
     compaction = type(error) is CompactionError
     code = getattr(error, "code", None) if compaction else None
     count_failure = count_diagnostic(error)

@@ -179,6 +179,34 @@ def test_summary_pause_rejects_unknown_or_malformed_code(code):
     assert 'SECRET' not in json.dumps(failure)
 
 
+@pytest.mark.parametrize('error_type', [RuntimeError, SyntaxError, AttributeError])
+def test_failure_description_never_imports_optional_context(monkeypatch, error_type):
+    import builtins
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    original = builtins.__import__
+    imports = []
+    def guarded_import(name, *args, **kwargs):
+        if name.startswith('amplifier_module_context_managed'):
+            imports.append(name)
+            raise error_type('Broken installed optional package')
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', guarded_import)
+    result = turn_failure(ValueError('PRIVATE'))
+    assert result['error_category'] == 'unknown'
+    assert result['error_type'] == 'ValueError'
+    assert not imports
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+def test_loaded_real_context_error_when_available(monkeypatch):
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    module = pytest.importorskip('amplifier_module_context_managed.errors')
+    result = turn_failure(module.CompactionError('model_transition_required', 'PRIVATE'))
+    assert result['error_code'] == 'model_transition_required'
+    assert result['error_category'] == 'context_compaction'
+    assert 'PRIVATE' not in json.dumps(result)
+
+
 @pytest.mark.parametrize('code,message', SUMMARY_PAUSE_MESSAGES)
 async def test_summary_pause_keeps_cause_and_input_identity_without_replay(code, message):
     runtime = Runtime()
