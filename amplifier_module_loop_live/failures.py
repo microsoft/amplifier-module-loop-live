@@ -1,6 +1,7 @@
 """Bounded public turn failures; exception payloads remain private causes."""
 
 import re
+import sys
 
 from amplifier_core.llm_errors import (
     AuthenticationError,
@@ -12,6 +13,35 @@ from amplifier_core.llm_errors import (
     ProviderUnavailableError,
     RateLimitError,
 )
+
+
+# Only developer-authored words may leave the context exception boundary.
+# Context can copy a backend exception's code; a valid-looking word is not proof.
+CONTEXT_ERROR_CODES = frozenset({
+    "authoritative_measurement_unavailable", "checkpoint_persist_failed",
+    "checkpoint_retention_incompatible", "disabled", "invalid_native_contract",
+    "model_transition_required", "native_checkpoint_invalid", "native_compaction_failed",
+    "native_failed", "native_input_oversized", "native_measurement_unavailable",
+    "native_no_reduction", "native_recovery_required_context_oversized",
+    "ordinary_compaction_deferred", "ordinary_pressure_unavailable", "previous_failure",
+    "recovery_arguments_invalid", "recovery_candidate_invalid", "recovery_checkpoint_rejected",
+    "recovery_command_changed", "recovery_contract_changed", "recovery_contract_unavailable",
+    "recovery_evidence_required", "recovery_guard_unavailable", "recovery_identity_changed",
+    "recovery_identity_unavailable", "recovery_install_unconfirmed", "recovery_interrupted",
+    "recovery_journal_unavailable", "recovery_no_eligible_work", "recovery_outcome_unknown",
+    "recovery_preparation_failed", "recovery_request_changed", "recovery_retention_changed",
+    "recovery_save_unconfirmed", "recovery_source_changed", "recovery_source_unavailable",
+    "recovery_stop_unavailable", "recovery_unreconciled", "recovery_writer_unavailable",
+    "request_context_unavailable", "summary_archive_required", "summary_candidate_oversized",
+    "summary_empty", "summary_failed", "summary_input_oversized", "summary_no_fitting_prefix",
+    "summary_output_limit", "summary_progress_incompatible", "summary_provider_unavailable",
+    "summary_work_paused", "transition_allowance_changed", "transition_budget_exhausted",
+    "transition_budget_unavailable", "transition_call_invalid", "transition_call_unconfirmed",
+    "transition_candidate_invalid", "transition_contract_changed", "transition_input_changed",
+    "transition_intent_required", "transition_operation_unconfirmed", "transition_persistence_required",
+    "transition_source_invalid", "transition_unsupported", "uncounted_rebuild_changed",
+    "uncounted_rebuild_paused", "uncounted_rebuild_save_unconfirmed", "uncounted_rebuild_unknown",
+})
 
 
 def count_diagnostic(error):
@@ -53,16 +83,12 @@ def turn_failure(error, stage="manager_turn"):
     module = origin.tb_frame.f_globals.get("__name__", "") if origin else ""
     local_context = (module.startswith("amplifier_module_context_")
                      or module == "amplifier_module_loop_streaming")
-    compaction = (type(error).__module__ == "amplifier_module_context_managed.errors"
-                  and type(error).__name__ == "CompactionError")
+    try:  # A live error's class can only come from an already loaded module.
+        CompactionError = sys.modules["amplifier_module_context_managed.errors"].CompactionError
+    except Exception:
+        CompactionError = None
+    compaction = type(error) is CompactionError
     code = getattr(error, "code", None) if compaction else None
-    safe_codes = {"native_input_oversized", "native_checkpoint_invalid", "native_no_reduction",
-                  "native_measurement_unavailable", "native_compaction_failed",
-                  "disabled", "request_context_unavailable", "invalid_native_contract",
-                  "authoritative_measurement_unavailable", "summary_output_limit", "summary_empty",
-                  "summary_work_paused", "summary_progress_incompatible",
-                  "previous_failure", "summary_failed", "native_failed",
-                  "native_recovery_required_context_oversized", "checkpoint_persist_failed"}
     count_failure = count_diagnostic(error)
     if count_failure is not None:
         category, stage = 'context_measurement', 'context_preparation'
@@ -100,7 +126,7 @@ def turn_failure(error, stage="manager_turn"):
     # Class names from arbitrary third-party exceptions are not trusted text.
     kind = next((cls.__name__ for cls in type(error).__mro__
                  if cls.__module__ in {"builtins", "amplifier_core.llm_errors"}), "Exception")
-    return {**({"error_code": code} if isinstance(code, str) and code in safe_codes else {}),
+    return {**({"error_code": code} if type(code) is str and code in CONTEXT_ERROR_CODES else {}),
             **({'count_failure': count_failure} if count_failure is not None else {}),
             "error_type": "CompactionError" if compaction else kind, "error_category": category, "error_stage": stage,
             "error_message": message, "effects": "not_rolled_back", "replayed": False,

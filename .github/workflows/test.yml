@@ -170,3 +170,9 @@ jobs:
         run: |
           uv run --no-sync python -c 'from amplifier_module_provider_openai.native import NativeResponsesProvider'
           uv run --no-sync pytest -q tests/test_native_provider_adapter.py tests/test_native_history_options.py tests/test_native_provider_budget_compatibility.py tests/test_native_job_attribution.py tests/test_native_adapter_fallback.py tests/test_image_budget.py
+      - name: Exercise the real optional Context error boundary offline
+        run: |
+          uv pip install --python .venv/bin/python \
+            'amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@main#subdirectory=modules/context-managed'
+          uv run --no-sync python -c 'from amplifier_module_context_managed.boundary import BoundaryContextManager'
+          uv run --no-sync pytest -q tests/test_failures.py

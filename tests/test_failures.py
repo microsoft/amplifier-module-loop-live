@@ -1,14 +1,28 @@
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from amplifier_core import HookResult
 from amplifier_core.llm_errors import AuthenticationError, ContextLengthError, LLMTimeoutError
-from amplifier_module_loop_live.failures import ManagerTurnError, turn_failure
+from amplifier_module_loop_live.failures import CONTEXT_ERROR_CODES, ManagerTurnError, turn_failure
 from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
 from amplifier_module_loop_live.runtime import Runtime
+
+
+class CompactionError(RuntimeError):
+    def __str__(self):
+        raise AssertionError("Exception text must remain private")
+
+
+@pytest.fixture(autouse=True)
+def optional_context_error(monkeypatch):
+    # This is the optional module's exported class. A same-name class below is
+    # not that export. Do not require Context or any provider SDK in loop tests.
+    monkeypatch.setitem(sys.modules, 'amplifier_module_context_managed.errors',
+                        SimpleNamespace(CompactionError=CompactionError))
 
 
 def mount_inventory(coordinator):
@@ -74,17 +88,16 @@ async def test_local_failure_keeps_cause_and_identity_without_provider_error_or_
     'disabled', 'request_context_unavailable', 'invalid_native_contract',
     'authoritative_measurement_unavailable', 'summary_output_limit', 'summary_empty',
     'native_recovery_required_context_oversized', 'checkpoint_persist_failed',
-    'previous_failure', 'summary_failed', 'native_failed', 'private payload', {'secret': 'value'}])
+    'previous_failure', 'summary_failed', 'native_failed', 'model_transition_required',
+    'future_context_code', 'a' * 80, 'private payload', {'secret': 'value'}])
 def test_compaction_failure_preserves_bounded_code_without_optional_dependency(code):
-    error_class = type('CompactionError', (RuntimeError,), {
-        '__module__': 'amplifier_module_context_managed.errors'})
-    error = error_class('secret transcript and SDK response')
+    error = CompactionError('secret transcript and SDK response')
     error.code = code
     failure = turn_failure(error)
     assert failure['error_category'] == 'context_compaction'
     assert failure['error_stage'] == 'context_preparation'
     assert failure['error_type'] == 'CompactionError'
-    assert failure.get('error_code') == (code if isinstance(code, str) and code != 'private payload' else None)
+    assert failure.get('error_code') == (code if type(code) is str and code in CONTEXT_ERROR_CODES else None)
     assert 'secret' not in json.dumps(failure)
     assert 'private payload' not in json.dumps(failure)
     assert failure['retryable'] is False
@@ -101,12 +114,7 @@ SUMMARY_PAUSE_MESSAGES = [
 
 
 def compaction_pause(code):
-    def forbidden_str(self):
-        raise AssertionError('Exception text must remain private')
-
-    error_class = type('CompactionError', (RuntimeError,), {
-        '__module__': 'amplifier_module_context_managed.errors', '__str__': forbidden_str})
-    error = error_class('SECRET transcript, credential, path and SDK response')
+    error = CompactionError('SECRET transcript, credential, path and SDK response')
     error.code = code
     error.retryable = True  # Arbitrary exception attributes cannot authorize retries.
     error.details = {'body': 'SECRET', 'source': 'SECRET', 'policy': 'SECRET'}
@@ -133,6 +141,7 @@ def test_summary_pause_has_static_safe_nonretryable_failure(code, message):
 @pytest.mark.parametrize('module,name', [
     ('untrusted.errors', 'CompactionError'),
     ('amplifier_module_context_managed.errors', 'OtherError'),
+    ('amplifier_module_context_managed.errors', 'CompactionError'),
 ])
 def test_summary_pause_rejects_wrong_exception_identity(code, module, name):
     error = type(name, (RuntimeError,), {'__module__': module})('SECRET')
@@ -157,7 +166,8 @@ def test_summary_pause_does_not_accept_compaction_subclass(code):
     assert 'SECRET' not in json.dumps(failure)
 
 
-@pytest.mark.parametrize('code', ['summary_work_paused:SECRET', 'unknown', None, [], {'SECRET': True}])
+@pytest.mark.parametrize('code', ['summary_work_paused:SECRET', 'Upper', 'bad\n', 'a' * 81,
+                                  '', 'a1', None, [], {'SECRET': True}])
 def test_summary_pause_rejects_unknown_or_malformed_code(code):
     failure = turn_failure(compaction_pause(code))
     assert 'error_code' not in failure
@@ -167,6 +177,96 @@ def test_summary_pause_rejects_unknown_or_malformed_code(code):
     assert failure['error_stage'] == 'context_preparation'
     assert failure['retryable'] is False
     assert 'SECRET' not in json.dumps(failure)
+
+
+@pytest.mark.parametrize('error_type', [RuntimeError, SyntaxError, AttributeError])
+def test_failure_description_never_imports_optional_context(monkeypatch, error_type):
+    import builtins
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    original = builtins.__import__
+    imports = []
+    def guarded_import(name, *args, **kwargs):
+        if name.startswith('amplifier_module_context_managed'):
+            imports.append(name)
+            raise error_type('Broken installed optional package')
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', guarded_import)
+    result = turn_failure(ValueError('PRIVATE'))
+    assert result['error_category'] == 'unknown'
+    assert result['error_type'] == 'ValueError'
+    assert not imports
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+def test_loaded_real_context_error_when_available(monkeypatch):
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    module = pytest.importorskip('amplifier_module_context_managed.errors')
+    result = turn_failure(module.CompactionError('model_transition_required', 'PRIVATE'))
+    assert result['error_code'] == 'model_transition_required'
+    assert result['error_category'] == 'context_compaction'
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('code', sorted(CONTEXT_ERROR_CODES))
+def test_every_closed_context_code_is_forwarded(code):
+    error = CompactionError('PRIVATE')
+    error.code = code
+    result = turn_failure(error)
+    assert result['error_code'] == code
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('code', [
+    'native_input_oversized', 'native_checkpoint_invalid', 'native_no_reduction',
+    'native_measurement_unavailable', 'native_compaction_failed', 'disabled',
+    'request_context_unavailable', 'invalid_native_contract', 'authoritative_measurement_unavailable',
+    'summary_output_limit', 'summary_empty', 'previous_failure', 'summary_failed', 'native_failed',
+    'native_recovery_required_context_oversized', 'checkpoint_persist_failed',
+    *[code for code, _ in SUMMARY_PAUSE_MESSAGES]])
+def test_all_eighteen_old_payloads_stay_word_for_word(code):
+    messages = dict(SUMMARY_PAUSE_MESSAGES)
+    assert turn_failure(compaction_pause(code)) == {
+        'error_code': code, 'error_type': 'CompactionError', 'error_category': 'context_compaction',
+        'error_stage': 'context_preparation',
+        'error_message': messages.get(code, 'Context compaction failed. Original history is preserved; repair context preparation before continuing.'),
+        'effects': 'not_rolled_back', 'replayed': False, 'retryable': False}
+
+
+async def test_real_context_wrapped_foreign_code_never_reaches_generation_failed(monkeypatch):
+    monkeypatch.delitem(sys.modules, 'amplifier_module_context_managed.errors', raising=False)
+    context_module = pytest.importorskip('amplifier_module_context_managed.boundary')
+    monkeypatch.setitem(sys.modules, 'amplifier_module_context_managed.errors',
+                        SimpleNamespace(CompactionError=context_module.CompactionError))
+    manager = context_module.BoundaryContextManager({
+        'max_tokens': 10000, 'summarize_trigger': .01, 'summary_max_source_chars': 1200})
+    await manager.set_messages([
+        {'role': 'user', 'content': 'Preserve evidence.'},
+        {'role': 'assistant', 'content': 'x' * 4000},
+        {'role': 'user', 'content': 'Recent input.'},
+        {'role': 'assistant', 'content': 'Recent response.'},
+        {'role': 'user', 'content': 'Continue.'}])
+    async def complete(request):
+        error = RuntimeError('PRIVATE service body')
+        error.code = 'private_customer_meridian'
+        raise error
+    with pytest.raises(context_module.CompactionError) as wrapped:
+        await manager._prepare(SimpleNamespace(complete=complete), None, [])
+    assert wrapped.value.code == 'private_customer_meridian'  # The real copy path.
+    runtime = Runtime()
+    loop = BundleLiveOrchestrator({})
+    loop._execute_guarded_goal = AsyncMock(side_effect=wrapped.value)
+    capabilities = {'live.runtime': runtime}
+    coordinator = SimpleNamespace(get_capability=capabilities.get,
+        register_capability=capabilities.__setitem__, config={})
+    mount_inventory(coordinator)
+    hooks = SimpleNamespace(register=lambda *a, **kw: None, emit=AsyncMock(return_value=HookResult()))
+    with pytest.raises(ManagerTurnError):
+        await asyncio.wait_for(loop.execute('Read-only check', SimpleNamespace(get_messages=AsyncMock(return_value=[])),
+            {'fixture': SimpleNamespace(name='fixture', config={})}, {}, hooks, coordinator), 3)
+    failed, = [event for event in runtime.events if event['type'] == 'generation.failed']
+    assert 'error_code' not in failed
+    assert 'private_customer_meridian' not in json.dumps(failed)
+    assert 'PRIVATE' not in json.dumps(failed)
 
 
 @pytest.mark.parametrize('code,message', SUMMARY_PAUSE_MESSAGES)
