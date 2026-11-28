@@ -655,6 +655,28 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(e["type"] == "job.returned" for e in self.runtime.events), 1)
         await self.provider.reply("completed")
 
+    async def test_persistent_child_report_wakes_wait_and_stop_remains_effective(self):
+        await self.start()
+        await self.runtime.submit(Input("user", "background task"))
+        await self.provider.request()
+        await self.provider.reply(calls=[ToolCall(id="background", name="delegate", arguments={"async": True})])
+        await self.provider.request()
+        job_id = next(iter(self.loop.jobs))
+        await self.provider.reply(calls=[ToolCall(id="wait-report", name="live_job",
+            arguments={"action": "wait", "job_id": job_id})])
+        await self.runtime.wait_for(lambda e: e["type"] == "tool.pre" and e.get("tool") == "live_job", 3)
+        await self.runtime.inbox.put(("child_report", {"sessionId": "persistent", "report": "NEW-CHILD-REPORT"}))
+        request = await self.provider.request()
+        self.assertIn("NEW-CHILD-REPORT", str(request.messages))
+        self.assertEqual(self.tool.calls, 1)
+        await self.provider.reply(calls=[ToolCall(id="wait-again", name="live_job",
+            arguments={"action": "wait", "job_id": job_id})])
+        await self.runtime.wait_for(lambda e: e["type"] == "tool.pre" and e.get("call_id") == "wait-again", 3)
+        await self.runtime.submit(Input("stop", target="cancel"))
+        await self.runtime.wait_for(lambda e: e["type"] == "session.closed", 3)
+        self.assertTrue(self.runtime.stop_requested)
+        self.assertTrue(self.provider.requests.empty())
+
     async def test_explicit_sync_overrides_legacy_background_default(self):
         await self.start()
         await self.runtime.submit(Input("user", "finite delegate"))

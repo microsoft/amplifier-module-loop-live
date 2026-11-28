@@ -54,7 +54,7 @@ verified outcomes. Stop and await the execution task before cleaning up a sessio
 Optional capabilities are `live.host` (a `HostAdapter`), `live.jobs` (a private
 `JobStore`), `live.checkpoint`, and `live.attachments.encode`. The host owns
 approval policy, transport authentication, persistence location, and shutdown.
-`live_job.wait` sleeps until input arrives or a background job settles, including
+`live_job.wait` sleeps until input or a child report arrives, or a background job settles, including
 a sibling of the selected job. Its legacy `timeout` argument is accepted but no
 longer causes periodic model requests. Use `live_job.read` for an immediate status
 snapshot. Stop still cancels the foreground wait through ordinary loop teardown.
