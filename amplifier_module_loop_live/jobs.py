@@ -83,6 +83,13 @@ class JobControl:
                         or runtime.pending_steering or runtime.queued_inputs):
                     reason = "input_pending"
                 else:
+                    # A long-lived manager may never finish its active goal.
+                    # Offer this actual idle interval to the request owner's
+                    # optional checkpoint scheduler, without delaying inbox or
+                    # delegate events. Older turn engines simply lack the hook.
+                    maintain = getattr(self.loop, "schedule_waiting_context_maintenance", None)
+                    if callable(maintain):
+                        maintain()
                     event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
                         e["type"] in {"input.accepted", "input.queued"} or
                         e["type"] in {"job.returned", "job.failed", "job.cancelled"}), None)
