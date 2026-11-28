@@ -6,8 +6,9 @@ on:
 permissions:
   contents: read
 env:
-  # Candidate-graph evidence only; LIVE #36 depends on unmerged STREAMING #79.
-  LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@e83403c822308d20df5287bd56bb7cf37d33e906
+  # Qualify the exact waiting-compaction source graph, including interruption and Stop.
+  LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@571f6869707126bbc88c73304f6802baa6b38911
+  CONTEXT_MANAGED_CANDIDATE: git+https://github.com/microsoft/amplifier-bundle-context-managed@d04fae3049b7fa7da47eb0e0271c0bf06669cb62#subdirectory=modules/context-managed
 jobs:
   test:
     strategy:
@@ -31,6 +32,18 @@ jobs:
           uv pip install --python .venv/bin/python --no-deps \
             "amplifier-module-loop-streaming @ $LOOP_STREAMING_CANDIDATE"
           .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
+      - name: Require the exact managed Context and waiting integration
+        run: |
+          uv pip install --python .venv/bin/python --no-deps \
+            "amplifier-module-context-managed @ $CONTEXT_MANAGED_CANDIDATE"
+          .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-context-managed").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["CONTEXT_MANAGED_CANDIDATE"].rsplit("@", 1)[1].split("#", 1)[0]'
+          uv run --no-sync pytest -q tests/test_waiting_context_compaction.py --junitxml=waiting-context.xml
+          .venv/bin/python - <<'PYTEST_REPORT'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("waiting-context.xml").getroot().findall(".//testcase")
+          assert len(cases) == 4, "All waiting integration cases must run"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases)
+          PYTEST_REPORT
       - run: uv run --no-sync pytest -q
       - run: uv build
       - name: Check installed wheel without application adapters
