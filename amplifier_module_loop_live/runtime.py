@@ -69,6 +69,46 @@ class Runtime:
         self.steering_wake = None
         self.steering_closed = False
         self.stop_requested = False
+        self._maintenance = None
+
+    async def request_maintenance(self, request_id, generation_id):
+        """Wake an existing wait once, without admitting input or starting work.
+
+        The host owns the maintenance instruction and its saved boundary. This
+        marker only releases an in-flight wait in the named live generation.
+        It cannot suspend, cancel, finish or replay a delegate.
+        """
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
+            raise ValueError("A bounded maintenance request identity is required")
+        if (not generation_id or self.closed or self.stop_requested
+                or (self.generation or {}).get("id") != generation_id):
+            return False
+        current = self._maintenance
+        if current:
+            if (current["id"], current["generation_id"]) != (request_id, generation_id):
+                raise ValueError("Another maintenance request owns this generation")
+            return True  # Observation never rearms an already consumed wake.
+        self._maintenance = {"id": request_id, "generation_id": generation_id, "consumed": False}
+        await self.emit("maintenance.requested", request_id=request_id,
+                        target_generation_id=generation_id)
+        return True
+
+    def clear_maintenance(self, request_id):
+        if self._maintenance and self._maintenance["id"] == request_id:
+            self._maintenance = None
+
+    def maintenance_pending(self, request_id=None):
+        current = self._maintenance
+        return bool(current and not current["consumed"] and not self.closed
+                    and not self.stop_requested
+                    and (self.generation or {}).get("id") == current["generation_id"]
+                    and (request_id is None or current["id"] == request_id))
+
+    def consume_maintenance(self):
+        if self.maintenance_pending():
+            self._maintenance["consumed"] = True
+            return self._maintenance["id"]
+        return None
 
     async def submit(self, command: Input):
         if self.closed:
@@ -120,6 +160,7 @@ class Runtime:
         self.accepted[command.id] = command
         if command.kind == "stop":
             self.stop_requested = True
+            self._maintenance = None
         if command.target_generation_id is not None:
             self.steering_outcomes[command.id] = {"accepted": True, "inputId": command.id, "generationId": command.target_generation_id, "disposition": "queued"}
         await self.emit("input.accepted", input_id=command.id, kind=command.kind,
@@ -147,6 +188,7 @@ class Runtime:
         # Optional portable generation correlation. A generation is one finite
         # manager turn; it may finish while delegated jobs are still running.
         if event_type == "generation.started":
+            self._maintenance = None
             self.steering_closed = False
             self.generation = {"id": data["generation_id"], "initial_input_id": data.get("initial_input_id"), "input_ids": [], "accepted_input_ids": []}
         generation = self.generation
@@ -187,6 +229,7 @@ class Runtime:
             self.changed.notify_all()
         if event_type in {"generation.finished", "generation.failed", "generation.detached"}:
             self.generation = None
+            self._maintenance = None
         return event
 
     async def wait_for(self, predicate, timeout=30):

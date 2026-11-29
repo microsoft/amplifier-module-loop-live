@@ -67,6 +67,15 @@ outcome known while answering new messages, and rejects stale publication if
 its source or pending operations changed. Older engines without the optional hook
 retain the same waiting behavior.
 
+A host performing cooperative maintenance can call
+`await runtime.request_maintenance(request_id, generation_id)` for the exact
+active generation. This wakes `live_job.wait` once with `wake_reason="maintenance"`,
+including a request registered immediately before the wait. Repeating the same
+request never rearms it. `runtime.clear_maintenance(request_id)`, Stop, or the
+generation ending invalidates the marker. It admits no input, starts no turn,
+and neither cancels nor resumes a job. The host owns any save/return instruction,
+child coordination and persistence; this is not a native suspension protocol.
+
 Runtime history is bounded observation, not a replay log. Saved interrupted jobs
 are evidence and are never automatically dispatched again.
 
