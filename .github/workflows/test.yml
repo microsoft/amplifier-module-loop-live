@@ -6,9 +6,11 @@ on:
 permissions:
   contents: read
 env:
+  CORE_CANDIDATE: git+https://github.com/microsoft/amplifier-core@80053e56bf14f1691fbdee6e657a3c6155060c46
   # Qualify native suspension and waiting compaction against this exact engine.
   LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@5022b3c8f1fe767309c7c165dc252ea5473a8938
   CONTEXT_MANAGED_CANDIDATE: git+https://github.com/microsoft/amplifier-bundle-context-managed@d04fae3049b7fa7da47eb0e0271c0bf06669cb62#subdirectory=modules/context-managed
+  FOUNDATION_CANDIDATE: git+https://github.com/microsoft/amplifier-foundation@c7075410ff099f16402e1a2d21bdbcf747ef8552
 jobs:
   test:
     strategy:
@@ -26,12 +28,24 @@ jobs:
       - name: Resolve current Amplifier sources
         run: |
           uv pip install --python .venv/bin/python --upgrade \
-            'amplifier-core @ git+https://github.com/microsoft/amplifier-core@main' \
+            "amplifier-core @ $CORE_CANDIDATE" \
             'amplifier-module-loop-streaming @ git+https://github.com/microsoft/amplifier-module-loop-streaming@main' \
             'amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main'
           uv pip install --python .venv/bin/python --no-deps \
             "amplifier-module-loop-streaming @ $LOOP_STREAMING_CANDIDATE"
           .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
+          .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-core").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["CORE_CANDIDATE"].rsplit("@", 1)[1]'
+      - name: Require the actual delegate continuation owner
+        run: |
+          uv pip install --python .venv/bin/python \
+            "amplifier-foundation @ $FOUNDATION_CANDIDATE" \
+            "amplifier-module-tool-delegate @ $FOUNDATION_CANDIDATE#subdirectory=modules/tool-delegate"
+          .venv/bin/python - <<'PYTHON'
+          import importlib.metadata as m, json, os
+          expected = os.environ["FOUNDATION_CANDIDATE"].rsplit("@", 1)[1]
+          for name in ("amplifier-foundation", "amplifier-module-tool-delegate"):
+              assert json.loads(m.distribution(name).read_text("direct_url.json"))["vcs_info"]["commit_id"] == expected
+          PYTHON
       - name: Require the exact managed Context and waiting integration
         run: |
           uv pip install --python .venv/bin/python --no-deps \
@@ -50,7 +64,7 @@ jobs:
         run: |
           uv venv "$RUNNER_TEMP/loop-live-smoke"
           uv pip install --python "$RUNNER_TEMP/loop-live-smoke/bin/python" dist/*.whl \
-            'amplifier-core @ git+https://github.com/microsoft/amplifier-core@main'
+            "amplifier-core @ $CORE_CANDIDATE"
           uv pip install --python "$RUNNER_TEMP/loop-live-smoke/bin/python" --no-deps \
             "amplifier-module-loop-streaming @ $LOOP_STREAMING_CANDIDATE"
           "$RUNNER_TEMP/loop-live-smoke/bin/python" -I -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
@@ -172,7 +186,7 @@ jobs:
       - name: Resolve current Amplifier sources and optional provider
         run: |
           uv pip install --python .venv/bin/python --upgrade \
-            'amplifier-core @ git+https://github.com/microsoft/amplifier-core@main' \
+            "amplifier-core @ $CORE_CANDIDATE" \
             'amplifier-module-loop-streaming @ git+https://github.com/microsoft/amplifier-module-loop-streaming@main' \
             'amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main' \
             'amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main'

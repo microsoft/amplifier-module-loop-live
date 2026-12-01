@@ -71,7 +71,9 @@ class JobControl:
             if job is None:
                 raise ValueError("Unknown job_id in this session")
             reason = None
-            if action == "cancel" and not job["task"].done():
+            if action == "cancel" and job.get("status") == "paused":
+                await self.loop.cancel_paused_job(job)
+            elif action == "cancel" and not job["task"].done():
                 self.loop.cancel_job(job)
                 job["status"] = "cancel_requested"
                 await self.loop.runtime.emit("job.cancel_requested", job_id=identity, call_id=job["call_id"])
@@ -79,7 +81,9 @@ class JobControl:
                 runtime = self.loop.runtime
                 cursor = runtime.sequence
                 # Input or reports already queued must also release the wait.
-                if (self.loop.pending
+                if runtime.pause_epoch:
+                    reason = "paused"
+                elif (self.loop.pending
                         or runtime.pending_steering or runtime.queued_inputs):
                     reason = "input_pending"
                 elif runtime.consume_maintenance():
@@ -96,9 +100,12 @@ class JobControl:
                         event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
                             e["type"] in {"input.accepted", "input.queued"} or
                             e["type"] in {"job.returned", "job.failed", "job.cancelled"} or
+                            e["type"] == "session.pause_requested" and runtime.pause_epoch or
                             e["type"] == "maintenance.requested" and
                             runtime.maintenance_pending(e.get("request_id"))), None)
-                        if event["type"] == "maintenance.requested":
+                        if event["type"] == "session.pause_requested":
+                            reason = "paused"
+                        elif event["type"] == "maintenance.requested":
                             if not runtime.consume_maintenance():
                                 cursor = event["sequence"]
                                 continue  # Stop/removal won before consumption.

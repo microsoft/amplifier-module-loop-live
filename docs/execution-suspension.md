@@ -1,4 +1,4 @@
-# Root execution suspension
+# Execution suspension
 
 A participating host can pause an accepted root execution at the streaming
 engine's settled boundary, retire its process, and explicitly resume the same
@@ -6,9 +6,9 @@ generation after remounting. The original instruction stays in canonical
 history once. A returned tool call that has not started waits for resume;
 completed tool results are retained and are not dispatched again.
 
-This first slice covers conventional providers and roots without live jobs.
-It does not qualify delegate continuations, background jobs, opaque native
-providers, application updates, or a change of the mounted execution graph.
+This covers conventional providers and cooperating delegated children, including
+the existing background job path. Opaque native providers, application updates
+and a change of the mounted execution graph remain outside this qualification.
 Ordinary hosts that supply no suspension owner keep their current behavior.
 
 The host supplies the streaming engine's existing `execution.suspension`
@@ -57,8 +57,47 @@ attributed to the original generation and input identities. Process-local
 activation tokens are never serialized; pending input receives the admitted
 current writer's token. Stop remains available while paused.
 
+## Existing child and job owners
+
+`live_job.wait` stays an observation. Pause wakes its existing wait with
+`wake_reason: "paused"` and the current job identity/status; it does not claim
+completion or serialize a Python wait stack. The streaming engine then saves
+its ordinary boundary before another model request.
+
+An owned background task must finish, or return an explicit native tool
+continuation through its mounted tool's `resume_execution`. The existing
+`live.jobs` JobStore records that continuation in the original call/job row with
+status `paused`. The live envelope's `jobs` list contains only paused
+`job_id`, `call_id` and `continuation` fingerprints of those rows. Completed
+history is retained in its existing ledger and does not block or resume.
+`session.pause_waiting` names current jobs that have not yet settled. An
+external operation that cannot settle remains that specific unresolved job.
+
+The parent saves its live envelope only after current job tasks settle and
+their inbox events are processed. The host must also confirm owned child
+teardown; a detached child or an accepted cancellation request is not proof.
+On a suspended mount, open the same JobStore without running `recover()` against
+the exact saved transcript: ordinary recovery may reconcile results and change
+the history witness. Restoration verifies the paused job references and starts
+nothing. After native parent resume admission and revalidation, the existing
+job executor consumes each paused row before scheduling the original tool's
+continuation. A subsequent process loss is uncertainty, never automatic replay.
+
+The real Foundation delegate owns the original child/call attribution, remaining
+deadline and completion contract. Its host owns child checkpoint, remount and
+once-only native admission. Paused-job Cancel invokes the mounted tool's
+`cancel_execution`, whose delegate implementation awaits acknowledged
+`session.cancel` under the original parent/call identity. Only then does the
+JobStore publish cancellation. A refused cancellation retains the checkpoint;
+Stop also revokes a child frame that arrived while current work was settling.
+
 The real-Core tests in `tests/test_execution_suspension.py` use an offline
 provider and fixture host persistence. They cover process release/remount,
 parallel tool settlement, queued input under a new writer, both checkpoint
-refusals and native resume refusals. They do not prove a host's durable storage,
-live provider behavior, operating-system handoff or child/job suspension.
+refusals and native resume refusals. `tests/test_job_execution_suspension.py`
+also mounts the actual delegate and native child loop, preserves a completed
+parallel sibling, and exercises job claims, Cancel and teardown races. These
+fixtures do not prove an application's durable storage, live providers or
+operating-system handoff. Core 2.0.2 wraps exceptions at its public execution
+boundary; the fixture's child owner uses only its freshly acknowledged native
+frame and completed teardown, never exception text or an earlier disk record.

@@ -1,0 +1,449 @@
+"""Real Core, streaming, live and delegate owners with offline host persistence.
+
+The fixture does not qualify an application's process handoff or filesystem.
+"""
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from amplifier_core import AmplifierSession, HookResult
+from amplifier_core.message_models import ToolCall
+from amplifier_module_loop_streaming.suspension import ExecutionSuspended, ToolExecutionSuspended
+from amplifier_module_tool_delegate import DelegateTool
+
+from amplifier_module_loop_live.job_store import JobStore
+from amplifier_module_loop_live.runtime import Input, Runtime
+from test_execution_suspension import Effect, Owner, Provider, close
+
+
+class ChildPaused(BaseException):
+    def __init__(self, child):
+        self.child = child
+
+
+class Children:
+    """Fixture host owns child history, native checkpoint, claim and teardown."""
+    def __init__(self, root, runtime, provider, effect, counts):
+        self.root, self.runtime = Path(root), runtime
+        self.provider, self.effect, self.counts = provider, effect, counts
+        self.active = set()
+        self.cancelled = set()
+        self.admit_cancel = True
+        self.checkpointed, self.finish_teardown = asyncio.Event(), asyncio.Event()
+        self.tearing_down = asyncio.Event()
+        self.finish_teardown.set()
+
+    async def run(self, identity, instruction=None, *, resume=False):
+        child_root = self.root / identity
+        child_root.mkdir(exist_ok=True)
+        session = AmplifierSession({"session": {
+            "orchestrator": {"module": "loop-streaming", "config": {"min_delay_between_calls_ms": 0}},
+            "context": {"module": "context-simple"}}, "providers": []}, session_id=identity)
+        await session.initialize()
+        self.active.add(identity)
+        coordinator, paused = session.coordinator, None
+        await coordinator.mount("providers", self.provider, name="fixture")
+        await coordinator.mount("tools", self.effect, name="effect")
+        context = coordinator.get("context")
+        owner = Owner(child_root, self.runtime, context)
+        acknowledged = None
+        async def checkpoint(frame):
+            nonlocal acknowledged
+            if await owner.checkpoint(frame) is True:
+                acknowledged = frame
+                self.checkpointed.set()
+                return True
+            return False
+        coordinator.register_capability("execution.suspension", SimpleNamespace(
+            requested=owner.requested, checkpoint=checkpoint))
+        coordinator.register_capability("execution.resume", owner.claim)
+        try:
+            if resume:
+                boundary = json.loads((child_root / "boundary.json").read_text())
+                await context.set_messages(boundary["messages"])
+                result = await coordinator.get("orchestrator").resume(boundary["continuation"], context,
+                    coordinator.get("providers"), coordinator.get("tools"), coordinator.hooks, coordinator)
+            else:
+                result = await session.execute(instruction)
+        except ExecutionSuspended:
+            # Native type propagation is necessary but not sufficient: this
+            # run must also have acknowledged the exact child checkpoint.
+            if acknowledged is None:
+                raise
+            paused = {"session_id": identity, "frame_id": acknowledged["id"]}
+        finally:
+            try:
+                if acknowledged is not None:
+                    self.tearing_down.set()
+                    await self.finish_teardown.wait()
+            finally:
+                await session.cleanup()
+                self.active.remove(identity)
+        if paused:
+            raise ChildPaused(paused)
+        return {"session_id": identity, "output": result}
+
+    async def spawn(self, **kwargs):
+        self.counts["spawn"] += 1
+        return await self.run(kwargs["sub_session_id"], kwargs["instruction"])
+
+    def capture(self, error, delegation):
+        if not isinstance(error, ChildPaused):
+            return None
+        assert error.child["session_id"] not in self.active
+        return ToolExecutionSuspended({"version": 1, "kind": "delegate",
+            "delegation": delegation, "child": error.child})
+
+    async def resume(self, continuation):
+        child = continuation["child"]
+        boundary = json.loads((self.root / child["session_id"] / "boundary.json").read_text())
+        assert boundary["continuation"]["id"] == child["frame_id"]
+        self.counts["resume"] += 1
+        return await self.run(child["session_id"], resume=True)
+
+    async def cancel(self, *, session_id):
+        if session_id in self.active or not self.admit_cancel:
+            return False
+        root = self.root / session_id
+        boundary = json.loads((root / "boundary.json").read_text())
+        (root / ("claimed-" + boundary["continuation"]["id"])).write_text("cancelled")
+        self.cancelled.add(session_id)
+        return True
+
+
+async def start(root, provider, child_provider, effect, counts, *, restored=False, root_effect=None):
+    root = Path(root)
+    runtime = Runtime(session_id="original-parent")
+    session = AmplifierSession({"session": {
+        "orchestrator": {"module": "loop-live", "config": {"min_delay_between_calls_ms": 0}},
+        "context": {"module": "context-simple"}}, "agents": {"worker": {}}, "providers": []},
+        session_id=runtime.session_id)
+    await session.initialize()
+    coordinator = session.coordinator
+    await coordinator.mount("providers", provider, name="fixture")
+    delegate = DelegateTool(coordinator, {"features": {"return_contract": {"enabled": False}},
+                                         "settings": {"timeout": None}})
+    await coordinator.mount("tools", delegate, name="delegate")
+    if root_effect is not None:
+        await coordinator.mount("tools", root_effect, name=root_effect.name)
+    context = coordinator.get("context")
+    owner = Owner(root, runtime, context)
+    ledger = JobStore(root / "jobs")
+    children = Children(root, runtime, child_provider, effect, counts)
+    for key, value in {"live.runtime": runtime, "live.jobs": ledger,
+            "execution.suspension": owner, "execution.resume": owner.claim,
+            "live.suspend": owner.live_checkpoint, "session.spawn": children.spawn,
+            "session.suspension": children, "session.execution_resume": children.resume,
+            "session.cancel": children.cancel}.items():
+        coordinator.register_capability(key, value)
+    completions = []
+    async def completed(event, data):
+        completions.append(data)
+        return HookResult()
+    coordinator.hooks.register("delegate:agent_completed", completed)
+    if restored:
+        boundary = json.loads((root / "boundary.json").read_text())
+        await context.set_messages(boundary["messages"])
+        coordinator.register_capability("live.suspended_execution", json.loads((root / "live.json").read_text()))
+    task = asyncio.create_task(session.execute(""))
+    await runtime.wait_for(lambda e: e["type"] == "session.ready", 3)
+    return SimpleNamespace(session=session, runtime=runtime, task=task, owner=owner,
+        ledger=ledger, children=children, completions=completions, loop=coordinator.get("orchestrator"))
+
+
+async def finish(state):
+    await close(state.session, state.runtime, state.task)
+    state.ledger.close()
+
+
+async def delegate_and_wait(state, provider, child_provider):
+    await state.runtime.submit(Input("user", "parent original", id="original-input"))
+    await provider.request()
+    await provider.reply(calls=[ToolCall(id="original-call", name="delegate", arguments={
+        "agent": "worker", "instruction": "child original", "context_depth": "none", "async": True})])
+    await provider.request()
+    await child_provider.request()
+    job_id = next(identity for identity, job in state.loop.jobs.items() if job["call_id"] == "original-call")
+    waiting = asyncio.Event()
+    maintain = state.loop.schedule_waiting_context_maintenance
+    def entered_wait():
+        waiting.set()
+        return maintain()
+    state.loop.schedule_waiting_context_maintenance = entered_wait
+    await provider.reply(calls=[ToolCall(id="original-wait", name="live_job", arguments={
+        "action": "wait", "job_id": job_id})])
+    await asyncio.wait_for(waiting.wait(), 3)
+    return job_id
+
+
+async def pause_child(state, provider, child_provider):
+    job_id = await delegate_and_wait(state, provider, child_provider)
+    generation = state.runtime.generation["id"]
+    await state.runtime.request_pause("pause")
+    await state.runtime.wait_for(lambda e: e["type"] == "tool.post" and e.get("call_id") == "original-wait", 3)
+    assert not state.runtime.pause_ready and not (state.owner.root / "live.json").exists()
+    assert not state.loop.jobs[job_id]["task"].done()
+    assert provider.requests.empty()
+    await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+    await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+    assert not state.children.active
+    assert state.ledger.rows["original-call"]["status"] == "paused"
+    assert state.loop.jobs[job_id]["task"].done()
+    return job_id, generation
+
+
+async def test_actual_wait_and_delegate_resume_the_original_child_job_and_call(tmp_path):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        job_id, generation = await pause_child(state, provider, child_provider)
+        assert effect.count == 0 and counts == {"spawn": 1, "resume": 0}
+        assert not state.completions
+        await state.runtime.release_paused("pause")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+    state = await start(tmp_path, provider, child_provider, effect, counts, restored=True)
+    try:
+        assert counts == {"spawn": 1, "resume": 0} and effect.count == 0
+        await state.runtime.resume_paused("pause")
+        child_request = await child_provider.request()
+        assert str(child_request.messages).count("child original") == 1
+        assert effect.count == 1 and counts == {"spawn": 1, "resume": 1}
+        request = await provider.request()
+        assert "paused" in str(request.messages)
+        assert str(request.messages).count("parent original") == 1
+        assert next(iter(state.loop.jobs)) == job_id
+        await provider.reply(calls=[ToolCall(id="resumed-wait", name="live_job", arguments={
+            "action": "wait", "job_id": job_id})])
+        await state.runtime.wait_for(lambda e: e["type"] == "tool.pre" and e.get("call_id") == "resumed-wait", 3)
+        await child_provider.reply("child completed")
+        request = await provider.request()
+        assert "child completed" in str(request.messages)
+        assert len(state.completions) == 1
+        assert state.completions[0]["tool_call_id"] == "original-call"
+        assert state.ledger.rows["original-call"]["status"] == "returned"
+        results = [row for row in await state.session.coordinator.get("context").get_messages()
+                   if row.get("tool_call_id") == "original-call"]
+        assert len(results) == 1 and "child completed" in results[0]["content"]
+        await provider.reply("parent completed")
+        completed = await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        assert completed["generation_id"] == generation
+        assert counts == {"spawn": 1, "resume": 1} and effect.count == 1
+    finally:
+        await finish(state)
+
+
+@pytest.mark.parametrize("refusal", ["stop", "admission"])
+async def test_parent_refusal_never_claims_or_resumes_its_paused_child(tmp_path, refusal):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        await pause_child(state, provider, child_provider)
+        if refusal == "stop":
+            await state.runtime.submit(Input("stop", target="cancel"))
+            await asyncio.wait_for(state.task, 3)
+        else:
+            state.owner.admit = False
+            await state.runtime.resume_paused("pause")
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(state.task, 3)
+        assert counts == {"spawn": 1, "resume": 0} and effect.count == 0
+        assert state.ledger.rows["original-call"]["status"] == ("cancelled" if refusal == "stop" else "paused")
+        assert not state.children.active
+        assert provider.requests.empty() and child_provider.requests.empty()
+    finally:
+        await finish(state)
+
+
+async def test_terminal_history_is_preserved_without_blocking_or_replaying_jobs(tmp_path):
+    ledger = JobStore(tmp_path / "jobs")
+    ledger.begin(ToolCall(id="old-call", name="delegate", arguments={"instruction": "old"}),
+                 "old-job", "old receipt")
+    ledger.finish("old-call", "original saved outcome", "returned")
+    ledger.close()
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        await pause_child(state, provider, child_provider)
+        assert state.loop.jobs["old-job"]["result"] == "original saved outcome"
+        saved = json.loads((tmp_path / "live.json").read_text())
+        assert [row["call_id"] for row in saved["jobs"]] == ["original-call"]
+        await state.runtime.release_paused("pause")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+    state = await start(tmp_path, provider, child_provider, effect, counts, restored=True)
+    try:
+        assert state.loop.jobs["old-job"]["result"] == "original saved outcome"
+        assert counts == {"spawn": 1, "resume": 0}
+        await state.runtime.release_paused("pause")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+
+
+async def test_job_checkpoint_failure_never_confirms_parent_pause(tmp_path, monkeypatch):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        await delegate_and_wait(state, provider, child_provider)
+        def refused(*args):
+            raise OSError("fixture publication refused")
+        monkeypatch.setattr(state.ledger, "suspend", refused)
+        await state.runtime.request_pause("pause")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(state.task, 3)
+        assert not any(e["type"] == "session.suspended" for e in state.runtime.events)
+        assert not (tmp_path / "live.json").exists()
+        assert effect.count == 0 and counts == {"spawn": 1, "resume": 0}
+        assert state.ledger.rows["original-call"]["status"] == "pending"
+    finally:
+        await finish(state)
+
+
+def test_claimed_job_after_process_loss_recovers_uncertainty_without_replay(tmp_path):
+    ledger = JobStore(tmp_path / "jobs")
+    call = ToolCall(id="original-call", name="delegate", arguments={"instruction": "original"})
+    continuation = {"version": 1, "kind": "delegate", "child": {"frame_id": "saved-frame"}}
+    ledger.begin(call, "original-job", "original receipt")
+    ledger.suspend(call.id, continuation)
+    transcript, recovered = ledger.recover([])
+    assert transcript == [] and recovered == []
+    ledger.resume_paused(call.id, continuation)
+    with pytest.raises(RuntimeError, match="consumed"):
+        ledger.resume_paused(call.id, continuation)
+    ledger.close()
+    ledger = JobStore(tmp_path / "jobs")
+    try:
+        transcript, recovered = ledger.recover([])
+        assert ledger.rows[call.id]["status"] == "interrupted"
+        assert "unconfirmed" in ledger.rows[call.id]["result"]
+        assert len(recovered) == 1
+        assert any(row.get("tool_call_id") == call.id for row in transcript)
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_cancel_paused_child_needs_ack_and_preserves_original_job(tmp_path, acknowledged):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        job_id, _ = await pause_child(state, provider, child_provider)
+        state.children.admit_cancel = acknowledged
+        cursor = state.runtime.sequence
+        await state.runtime.submit(Input("cancel_job", target=job_id))
+        await state.runtime.wait_for(lambda e: e["sequence"] > cursor and
+            e["type"] == ("job.cancelled" if acknowledged else "command.rejected"), 3)
+        await state.runtime.wait_for(lambda e: e["sequence"] > cursor and e["type"] == "session.suspended", 3)
+        assert state.ledger.rows["original-call"]["status"] == ("cancelled" if acknowledged else "paused")
+        assert bool(state.children.cancelled) is acknowledged
+        assert effect.count == 0 and counts == {"spawn": 1, "resume": 0}
+        await state.runtime.release_paused("pause")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+    if acknowledged:
+        state = await start(tmp_path, provider, child_provider, effect, counts, restored=True)
+        try:
+            await state.runtime.resume_paused("pause")
+            request = await provider.request()
+            assert "cancelled" in str(request.messages)
+            assert counts == {"spawn": 1, "resume": 0} and effect.count == 0
+            assert state.loop.jobs[job_id]["status"] == "cancelled"
+            await provider.reply("stopped child acknowledged")
+            await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        finally:
+            await finish(state)
+
+
+async def test_stop_while_child_is_running_never_announces_a_pause(tmp_path):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        await delegate_and_wait(state, provider, child_provider)
+        await state.runtime.request_pause("pause")
+        await state.runtime.submit(Input("stop", target="cancel"))
+        await asyncio.wait_for(state.task, 3)
+        assert state.runtime.events[-1]["status"] == "cancelled"
+        assert not any(e["type"] == "session.suspended" for e in state.runtime.events)
+        assert not state.children.active and effect.count == 0
+        assert counts == {"spawn": 1, "resume": 0}
+    finally:
+        await finish(state)
+
+
+async def test_stop_after_child_checkpoint_waits_for_teardown_not_a_pause_receipt(tmp_path):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        state.children.finish_teardown.clear()
+        await delegate_and_wait(state, provider, child_provider)
+        await state.runtime.request_pause("pause")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        await asyncio.wait_for(state.children.checkpointed.wait(), 3)
+        await asyncio.wait_for(state.children.tearing_down.wait(), 3)
+        assert state.children.active and not state.runtime.pause_ready
+        assert state.ledger.rows["original-call"]["status"] == "pending"
+        await state.runtime.submit(Input("stop", target="cancel"))
+        await asyncio.wait_for(state.task, 3)
+        assert not state.children.active and effect.count == 0
+        assert not any(e["type"] == "session.suspended" for e in state.runtime.events)
+        assert state.ledger.rows["original-call"]["status"] == "cancelled"
+    finally:
+        state.children.finish_teardown.set()
+        await finish(state)
+
+
+async def test_foreground_delegate_keeps_completed_parallel_sibling_through_remount(tmp_path):
+    provider, child_provider, effect, root_effect = Provider(), Provider(), Effect(), Effect()
+    root_effect.name = "root_effect"
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts, root_effect=root_effect)
+    try:
+        await state.runtime.submit(Input("user", "parent original", id="original-input"))
+        await provider.request()
+        await provider.reply(calls=[
+            ToolCall(id="original-call", name="delegate", arguments={"agent": "worker",
+                "instruction": "child original", "context_depth": "none"}),
+            ToolCall(id="settled-sibling", name="root_effect", arguments={})])
+        await child_provider.request()
+        await asyncio.wait_for(root_effect.started.get(), 3)
+        await state.runtime.request_pause("pause")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        assert not state.loop.jobs and not state.children.active
+        assert root_effect.count == 1 and effect.count == 0
+        assert state.runtime.suspended["continuation"]["phase"] == "settling_tools"
+        await state.runtime.release_paused("pause")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+    state = await start(tmp_path, provider, child_provider, effect, counts,
+                        restored=True, root_effect=root_effect)
+    try:
+        await state.runtime.resume_paused("pause")
+        await child_provider.request()
+        assert root_effect.count == 1 and effect.count == 1
+        await child_provider.reply("child completed")
+        request = await provider.request()
+        assert "child completed" in str(request.messages)
+        rows = await state.session.coordinator.get("context").get_messages()
+        assert len([row for row in rows if row.get("tool_call_id") == "settled-sibling"]) == 1
+        assert len(state.completions) == 1 and state.completions[0]["tool_call_id"] == "original-call"
+        assert counts == {"spawn": 1, "resume": 1}
+        await provider.reply("parent completed")
+        await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+    finally:
+        await finish(state)

@@ -202,8 +202,8 @@ permissions, or create a second scheduler. Hosts own durable pause/resume state.
 
 Participating hosts can also preserve and explicitly resume an accepted root
 generation through the engine's native continuation. See
-[root execution suspension](docs/execution-suspension.md) for the host boundary
-and current provider, delegate and live-job limitations.
+[execution suspension](docs/execution-suspension.md) for the existing child/job
+owners, host acknowledgement boundary and unsupported execution modes.
 
 ## Contributing
 

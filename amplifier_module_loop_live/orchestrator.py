@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from amplifier_core import HookResult
 from amplifier_module_loop_streaming import StreamingOrchestrator, ConversationProviderPin
 from amplifier_module_loop_streaming.media import initialize_media_consumer
-from amplifier_module_loop_streaming.suspension import ExecutionSuspended
+from amplifier_module_loop_streaming.suspension import ExecutionSuspended, ToolExecutionSuspended, ResumingTool
 from .runtime import Input, observation
 from .provenance import InputContext, ContinuationContext, input_metadata
 from .job_store import serialize_result
@@ -79,6 +79,13 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         if scope is not None:
             scope["result"] = result
         return result
+
+    async def _execute_with_goals(self, prompt, context, providers, tools, hooks, coordinator=None):
+        # Streaming sets this frame only after native resume admission and its
+        # second history/goal validation. No child starts before that claim.
+        if self.runtime and self._resume_continuation is not None:
+            self._resume_paused_jobs(tools, hooks, coordinator)
+        return await super()._execute_with_goals(prompt, context, providers, tools, hooks, coordinator)
 
     def _select_provider(self, providers):
         return self.root_provider or super()._select_provider(providers)
@@ -307,7 +314,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         native = self._select_provider(providers)
         native = native if getattr(native, "native_bundle_live", False) else None
         suspension_owner = coordinator.get_capability("execution.suspension")
-        runtime.pause_supported = lambda: (native is None and not self.jobs
+        runtime.pause_supported = lambda: (native is None and (not self.jobs or ledger is not None)
             and callable(getattr(suspension_owner, "requested", None))
             and callable(getattr(suspension_owner, "checkpoint", None))
             and callable(coordinator.get_capability("execution.resume"))
@@ -438,7 +445,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         and runtime.inbox.empty() and not idle and not runtime.pause_epoch):
                     idle = True
                     await runtime.emit("session.idle", text=last)
-                if (runtime.pause_epoch and runtime.suspended is not None and active is None
+                if (runtime.pause_epoch and runtime.suspended is not None and active is None and not self._active_jobs()
                         and runtime.inbox.empty() and not runtime.pause_ready and not runtime.stop_requested):
                     from .suspension import snapshot
                     saved = snapshot(self)
@@ -528,6 +535,10 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             raise RuntimeError("Native suspension requires a live pause request")
                         from .suspension import input_data
                         runtime.suspended = {"command": input_data(command), "continuation": frame}
+                        if self._active_jobs():
+                            await runtime.emit("session.pause_waiting", epoch=runtime.pause_epoch,
+                                job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
+                                reason="owned_jobs_unsettled")
                     elif kind == "input":
                         runtime.queued_inputs -= 1
                         if value.kind == "stop":
@@ -536,7 +547,13 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         if value.kind == "cancel_job":
                             self._validate_input_activation(value)
                             job = self.jobs.get(value.target)
-                            if job and not job["task"].done():
+                            if job and job.get("status") == "paused":
+                                try:
+                                    await self.cancel_paused_job(job)
+                                except Exception as exc:
+                                    await runtime.emit("command.rejected", input_id=value.id,
+                                        reason="cancellation_unconfirmed", error_type=type(exc).__name__)
+                            elif job and not job["task"].done():
                                 self.cancel_job(job)
                                 await runtime.emit("job.cancel_requested", job_id=value.target)
                             else:
@@ -636,6 +653,13 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         runtime.pause_epoch = None
                     elif kind == "bundle_job":
                         await self._job_returned(*value, deliver=True)
+                    elif kind == "bundle_job_suspended":
+                        await self.jobs[value]["task"]
+                        if self.jobs[value].get("cancel_requested"):
+                            await self.cancel_paused_job(self.jobs[value])
+                        else:
+                            await runtime.emit("job.paused", job_id=value, call_id=self.jobs[value]["call_id"],
+                                               effects="not_rolled_back")
                     elif kind in {"child_event", "child_report"}:
                         command = Input("service", json.dumps(value),
                             source="amplifier-child-lifecycle" if kind == "child_event" else "amplifier-child",
@@ -666,6 +690,16 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                 if not job["task"].done():
                     job["task"].cancel()
             await asyncio.gather(*(j["task"] for j in self.jobs.values()), return_exceptions=True)
+            if runtime.stop_requested:
+                # A child may acknowledge suspension while Stop is settling its
+                # task. Revoke that late frame through the same child owner.
+                for identity, job in self.jobs.items():
+                    if job.get("status") == "paused":
+                        try:
+                            await self.cancel_paused_job(job, deliver=False)
+                        except Exception as exc:
+                            await runtime.emit("job.cancel_unconfirmed", job_id=identity,
+                                call_id=job["call_id"], error_type=type(exc).__name__, effects="not_rolled_back")
             for provider in providers.values():
                 if getattr(provider, "native_bundle_live", False):
                     await provider.close_live()
@@ -712,6 +746,31 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         if job.get("started"):
             job["task"].cancel()
 
+    async def cancel_paused_job(self, job, *, deliver=True):
+        continuation = job["continuation"]
+        if continuation.get("kind") != "not_started":
+            cancel = getattr(self.tools.get(job["tool_call"]["name"]), "cancel_execution", None)
+            if not callable(cancel):
+                raise RuntimeError("This suspended tool has no acknowledged cancellation owner")
+            contexts = getattr(self.coordinator, "_tool_dispatch_contexts", None)
+            if contexts is None:
+                contexts = self.coordinator._tool_dispatch_contexts = {}
+            task = asyncio.current_task()
+            prior = contexts.get(task)
+            contexts[task] = {"tool_call_id": job["call_id"], "parallel_group_id": None}
+            try:
+                if await cancel(continuation) is not True:
+                    raise RuntimeError("Suspended tool cancellation was not acknowledged")
+            finally:
+                if prior is None:
+                    contexts.pop(task, None)
+                else:
+                    contexts[task] = prior
+        self.coordinator.get_capability("live.jobs").cancel_paused(job["call_id"], continuation)
+        job["continuation"] = None
+        identity = next(identity for identity, current in self.jobs.items() if current is job)
+        await self._job_returned(identity, None, "cancelled", deliver=deliver)
+
     async def _execute_tool_only(self, tool_call, tools, hooks, parallel_group_id, coordinator=None):
         arguments = tool_call.arguments or {}
         eligible = tool_call.name in self.config.get("background_tools", ["delegate"])
@@ -738,43 +797,76 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             ledger.begin(tool_call, job_id, receipt,
                          provider.async_calls.get(tool_call.id) if provider else None)
 
-        async def work():
-            from .scope import JOB_CALL
-            job_token=JOB_CALL.set(tool_call.id)
-            # Isolate turn counters and ephemeral hook buffers from the manager.
-            # The original engine still runs tool:pre/approval, dispatch identity,
-            # cancellation tracking, tool:post and output modification.
-            executor = StreamingOrchestrator(self.config)
-            injections = ()
-            try:
-                job = self.jobs[job_id]
-                job["started"] = True
-                if job.get("cancel_requested"):
-                    raise asyncio.CancelledError
-                _, _, result = await executor._execute_tool_only(
-                    tool_call, tools, hooks, parallel_group_id, coordinator)
-                outcome, injections = "returned", executor._pending_ephemeral_injections
-            except asyncio.CancelledError:
-                result, outcome = None, "cancelled"
-            except Exception as exc:
-                result, outcome = type(exc).__name__, "failed"
-            finally:
-                JOB_CALL.reset(job_token)
-            # Commit after the normal tool post-hooks, before the inbox/event
-            # publication. A crash in that gap must preserve the actual report.
-            try:
-                if ledger:
-                    ledger.finish(tool_call.id, result, outcome)
-            except Exception as exc:
-                await runtime.inbox.put(("bundle_persistence_error", type(exc).__name__))
-                return
-            await runtime.inbox.put(("bundle_job", (job_id, result, outcome, injections)))
-
-        self.jobs[job_id] = {"task": asyncio.create_task(work()), "call_id": tool_call.id,
+        self.jobs[job_id] = {"task": asyncio.create_task(self._run_background_job(
+            job_id, tool_call, tools, hooks, parallel_group_id, coordinator)), "call_id": tool_call.id,
                              "tool_call": tool_call.model_dump(), "receipt": receipt, "status": "pending"}
         self._tool_calls_this_turn += 1
         await runtime.emit("job.queued", job_id=job_id, call_id=tool_call.id, tool=tool_call.name)
         return tool_call.id, tool_call.name, self.jobs[job_id]["receipt"]
+
+    async def _run_background_job(self, job_id, tool_call, tools, hooks, parallel_group_id, coordinator):
+        from .scope import JOB_CALL
+        runtime = self.runtime
+        ledger = coordinator.get_capability("live.jobs")
+        job = self.jobs[job_id]
+        job_token = JOB_CALL.set(tool_call.id)
+        # This existing executor owns approval, call attribution and completion;
+        # a resumed tool changes only its explicit continuation entry point.
+        executor = StreamingOrchestrator(self.config)
+        injections = ()
+        try:
+            job["started"] = True
+            if job.get("cancel_requested") or runtime.stop_requested:
+                raise asyncio.CancelledError
+            _, _, result = await executor._execute_tool_only(
+                tool_call, tools, hooks, parallel_group_id, coordinator)
+            outcome, injections = "returned", executor._pending_ephemeral_injections
+        except ToolExecutionSuspended as paused:
+            try:
+                if ledger is None:
+                    raise RuntimeError("Suspended jobs require their durable job owner")
+                ledger.suspend(tool_call.id, paused.continuation)
+                job.update(status="paused", continuation=paused.continuation)
+                await runtime.inbox.put(("bundle_job_suspended", job_id))
+            except Exception as exc:
+                await runtime.inbox.put(("bundle_persistence_error", type(exc).__name__))
+            return
+        except asyncio.CancelledError:
+            result, outcome = None, "cancelled"
+        except Exception as exc:
+            result, outcome = type(exc).__name__, "failed"
+        finally:
+            JOB_CALL.reset(job_token)
+        try:
+            if ledger:
+                ledger.finish(tool_call.id, result, outcome)
+        except Exception as exc:
+            await runtime.inbox.put(("bundle_persistence_error", type(exc).__name__))
+            return
+        await runtime.inbox.put(("bundle_job", (job_id, result, outcome, injections)))
+
+    def _resume_paused_jobs(self, tools, hooks, coordinator):
+        from amplifier_core.message_models import ToolCall
+        ledger = coordinator.get_capability("live.jobs")
+        resumed = []
+        for identity, job in self.jobs.items():
+            if job.get("status") != "paused":
+                continue
+            continuation = job["continuation"]
+            call = ToolCall(**job["tool_call"])
+            mounted = tools if continuation.get("kind") == "not_started" else {
+                **tools, call.name: ResumingTool(tools.get(call.name), continuation)}
+            resumed.append((identity, job, call, mounted))
+        if self.runtime.stop_requested or coordinator.cancellation.is_cancelled:
+            raise asyncio.CancelledError
+        # Validate every completion owner above, then claim every row before
+        # scheduling any sibling. A refused write never starts a partial batch.
+        for _, job, call, _ in resumed:
+            ledger.resume_paused(call.id, job["continuation"])
+        for identity, job, call, mounted in resumed:
+            job.update(status="pending", continuation=None, started=False)
+            job["task"] = asyncio.create_task(self._run_background_job(
+                identity, call, mounted, hooks, None, coordinator))
 
     async def _job_returned(self, job_id, result, outcome, injections=(), *, deliver):
         job = self.jobs[job_id]
