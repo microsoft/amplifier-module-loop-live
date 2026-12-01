@@ -10,7 +10,7 @@ env:
   # Qualify native suspension and waiting compaction against this exact engine.
   LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@5022b3c8f1fe767309c7c165dc252ea5473a8938
   CONTEXT_MANAGED_CANDIDATE: git+https://github.com/microsoft/amplifier-bundle-context-managed@d04fae3049b7fa7da47eb0e0271c0bf06669cb62#subdirectory=modules/context-managed
-  FOUNDATION_CANDIDATE: git+https://github.com/microsoft/amplifier-foundation@c7075410ff099f16402e1a2d21bdbcf747ef8552
+  FOUNDATION_CANDIDATE: git+https://github.com/microsoft/amplifier-foundation@b00b09672b09b30f68855513de4b89db2c6d3dba
 jobs:
   test:
     strategy:
