@@ -323,6 +323,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             and callable(getattr(suspension_owner, "checkpoint", None))
             and callable(coordinator.get_capability("execution.resume"))
             and callable(coordinator.get_capability("live.suspend")))
+        runtime.pause_between_turns_supported = callable(coordinator.get_capability("live.resume"))
         runtime.anchored_steering_mode = "unavailable" if native else "request_boundary"
         runtime.steering_wake = lambda: self.steer(_WAKE)
         coordinator.register_capability("live.steering", {"version": 1,
@@ -420,13 +421,16 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     raise ValueError("This mount cannot restore the suspended root execution")
                 from .suspension import restore
                 restore(self, restored)
+                if runtime.generation is None:
+                    from .suspension import validate_boundary
+                    await validate_boundary(self, runtime.suspended)
             await runtime.emit("session.ready", mode="configured_bundle", native=bool(native),
                 steering="native" if native else "request_boundary", async_tools="native" if native else "delegate_job_handles" if
                 self.config.get("background_delegate") else "none",
                 providers=list(providers), tools=list(tools), agents=len(coordinator.config.get("agents", {})))
             if restored is not None:
                 await runtime.emit("session.suspended", epoch=runtime.pause_epoch,
-                                   generation_id=runtime.generation["id"])
+                                   generation_id=(runtime.generation or {}).get("id"))
             for job_id, job in self.jobs.items():
                 if job.get("recovered"):
                     await runtime.emit("job.recovered", job_id=job_id, call_id=job["call_id"],
@@ -449,9 +453,16 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         and runtime.inbox.empty() and not idle and not runtime.pause_epoch):
                     idle = True
                     await runtime.emit("session.idle", text=last)
-                if (runtime.pause_epoch and runtime.suspended is not None and active is None and not self._active_jobs()
+                if (runtime.pause_epoch and active is None and not self._active_jobs()
                         and runtime.inbox.empty() and not runtime.pause_ready and not runtime.stop_requested):
-                    from .suspension import snapshot
+                    from .suspension import snapshot, boundary, validate_boundary
+                    if runtime.generation is None:
+                        if runtime.suspended is None:
+                            runtime.suspended = await boundary(self)
+                        else:
+                            await validate_boundary(self, runtime.suspended)
+                    if runtime.suspended is None:
+                        raise RuntimeError("Paused turn has no acknowledged continuation")
                     saved = snapshot(self)
                     accepted = len(runtime.accepted)
                     save = coordinator.get_capability("live.suspend")
@@ -461,7 +472,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             and runtime.inbox.empty()):
                         runtime.pause_ready = True
                         await runtime.emit("session.suspended", epoch=runtime.pause_epoch,
-                                           generation_id=runtime.generation["id"])
+                                           generation_id=(runtime.generation or {}).get("id"))
                 if paused_action and runtime.pause_ready and runtime.inbox.empty():
                     event, paused_action = paused_action, None
                 else:
@@ -522,13 +533,29 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         if value != runtime.pause_epoch or not runtime.pause_ready or runtime.stop_requested:
                             await runtime.emit("session.resume_refused", epoch=value)
                             continue
-                        from .suspension import bind_pending, input_from
+                        from .suspension import bind_pending, input_from, snapshot, validate_boundary
                         saved = runtime.suspended
+                        if runtime.generation is None:
+                            envelope = snapshot(self)
+                            await validate_boundary(self, saved, envelope["jobs"])
+                            claim = coordinator.get_capability("live.resume")
+                            if not callable(claim) or await claim(envelope) is not True:
+                                raise RuntimeError("Between-turn resume was not admitted")
+                            await validate_boundary(self, saved, envelope["jobs"])
+                            if runtime.stop_requested:
+                                continue
                         current_activation = activation.current() if activation else None
-                        command = input_from(saved["command"], current_activation)
                         bind_pending(self, current_activation)
                         runtime.pause_epoch, runtime.suspended, runtime.pause_ready = None, None, False
-                        active = asyncio.create_task(turn(command, resume=saved["continuation"]))
+                        if runtime.generation is None:
+                            owner_token = LIVE_OWNER.set(self)
+                            try:
+                                self._resume_paused_jobs(tools, hooks, coordinator)
+                            finally:
+                                LIVE_OWNER.reset(owner_token)
+                        else:
+                            command = input_from(saved["command"], current_activation)
+                            active = asyncio.create_task(turn(command, resume=saved["continuation"]))
                         idle = False
                         await runtime.emit("session.resuming", epoch=value)
                     elif kind == "bundle_suspended":
@@ -597,7 +624,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             self.pending.append(value)
                             self.steer(_WAKE)
                             await runtime.emit("input.queued", input_id=value.id,
-                                delivery="request_boundary" if active is not None or runtime.suspended else "new_turn",
+                                delivery="request_boundary" if runtime.generation is not None else "new_turn",
                                 source=value.source, call_id=value.call_id)
                     elif kind == "bundle_turn":
                         await active
@@ -652,9 +679,11 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         await runtime.emit("generation.finished", text=final_content if isinstance(final_content, str) else "",
                             active_job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
                             disposition="manager_turn_finished")
-                        # Finishing before a native boundary leaves no execution
-                        # to resume. The ordinary completion is authoritative.
-                        runtime.pause_epoch = None
+                        # Completion never invents a parent continuation. A host
+                        # with live-envelope admission can still hold remaining
+                        # jobs and input at this real between-turn boundary.
+                        if not runtime.pause_between_turns_supported:
+                            runtime.pause_epoch = None
                     elif kind == "bundle_job":
                         await self._job_returned(*value, deliver=True)
                     elif kind == "bundle_job_suspended":
@@ -738,6 +767,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             await runtime.emit("session.closed", status=status)
             runtime.anchored_steering_mode = None
             runtime.pause_supported = None
+            runtime.pause_between_turns_supported = False
             self.running, self.runtime = False, None
         return json.dumps({"worker_status":status,"last_report":last,"effects":"not_rolled_back"}) if coordinator.get_capability("live.child") and status!="completed" else last
 

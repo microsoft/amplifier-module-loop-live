@@ -73,6 +73,7 @@ class Runtime:
         self.suspended = None
         self.pause_ready = False
         self.pause_supported = None
+        self.pause_between_turns_supported = False
 
     async def request_pause(self, epoch):
         """Hold execution; input admission stays with the existing queues."""
@@ -84,9 +85,10 @@ class Runtime:
             return
         if self.pause_epoch is not None:
             raise RuntimeError("A different pause owns this runtime")
-        if (not self.generation or self.generation.get("initial_input_id") not in self.accepted
+        has_turn = self.generation and self.generation.get("initial_input_id") in self.accepted
+        if (not (has_turn or self.generation is None and self.pause_between_turns_supported)
                 or not callable(self.pause_supported) or not self.pause_supported()):
-            raise RuntimeError("This execution does not support root suspension")
+            raise RuntimeError("This execution does not support suspension at its current boundary")
         self.pause_epoch = epoch
         self.inbox.put_nowait(("execution_pause", epoch))
         await self.emit("session.pause_requested", epoch=epoch)
