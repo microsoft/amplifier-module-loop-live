@@ -104,6 +104,10 @@ class Children:
             "delegation": delegation, "child": error.child})
 
     async def resume(self, continuation):
+        from amplifier_module_loop_live.scope import JOB_CALL
+        if JOB_CALL.get():
+            dispatch = self.parent._tool_dispatch_contexts[asyncio.current_task()]
+            assert dispatch["parallel_group_id"] == continuation["delegation"]["parallel_group_id"]
         child = continuation["child"]
         boundary = json.loads((self.root / child["session_id"] / "boundary.json").read_text())
         assert boundary["continuation"]["id"] == child["frame_id"]
@@ -139,6 +143,7 @@ async def start(root, provider, child_provider, effect, counts, *, restored=Fals
     owner = Owner(root, runtime, context)
     ledger = JobStore(root / "jobs")
     children = Children(root, runtime, child_provider, effect, counts)
+    children.parent = coordinator
     for key, value in {"live.runtime": runtime, "live.jobs": ledger,
             "execution.suspension": owner, "execution.resume": owner.claim,
             "live.suspend": owner.live_checkpoint, "session.spawn": children.spawn,

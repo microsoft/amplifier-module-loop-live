@@ -46,6 +46,7 @@ def paused_jobs(loop):
                 or row.get("job_id") != identity or row.get("continuation") != job.get("continuation")):
             raise RuntimeError("An unfinished job has no acknowledged continuation")
         saved.append({"job_id": identity, "call_id": job["call_id"],
+                      "parallel_group_id": row.get("parallel_group_id"),
                       "continuation": fingerprint(row["continuation"])})
     return sorted(saved, key=lambda row: row["call_id"])
 

@@ -68,7 +68,8 @@ An owned background task must finish, or return an explicit native tool
 continuation through its mounted tool's `resume_execution`. The existing
 `live.jobs` JobStore records that continuation in the original call/job row with
 status `paused`. The live envelope's `jobs` list contains only paused
-`job_id`, `call_id` and `continuation` fingerprints of those rows. Completed
+`job_id`, `call_id`, original `parallel_group_id` and `continuation` fingerprints
+of those rows. Completed
 history is retained in its existing ledger and does not block or resume.
 `session.pause_waiting` names current jobs that have not yet settled. An
 external operation that cannot settle remains that specific unresolved job.
@@ -98,6 +99,8 @@ refusals and native resume refusals. `tests/test_job_execution_suspension.py`
 also mounts the actual delegate and native child loop, preserves a completed
 parallel sibling, and exercises job claims, Cancel and teardown races. These
 fixtures do not prove an application's durable storage, live providers or
-operating-system handoff. Core 2.0.2 wraps exceptions at its public execution
-boundary; the fixture's child owner uses only its freshly acknowledged native
-frame and completed teardown, never exception text or an earlier disk record.
+operating-system handoff. They require the exact Core candidate selected in CI,
+which preserves typed native suspension through its public execute boundary.
+The fixture's child owner also requires its freshly acknowledged native frame
+and completed owned execution teardown; a typed exception or an earlier disk
+record alone is insufficient.

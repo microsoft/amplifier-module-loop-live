@@ -761,7 +761,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                 contexts = self.coordinator._tool_dispatch_contexts = {}
             task = asyncio.current_task()
             prior = contexts.get(task)
-            contexts[task] = {"tool_call_id": job["call_id"], "parallel_group_id": None}
+            contexts[task] = {"tool_call_id": job["call_id"], "parallel_group_id": job.get("parallel_group_id")}
             try:
                 if await cancel(continuation) is not True:
                     raise RuntimeError("Suspended tool cancellation was not acknowledged")
@@ -799,11 +799,13 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             from .scope import NATIVE_REQUEST
             provider = NATIVE_REQUEST.get()
             ledger.begin(tool_call, job_id, receipt,
-                         provider.async_calls.get(tool_call.id) if provider else None)
+                         provider.async_calls.get(tool_call.id) if provider else None,
+                         parallel_group_id=parallel_group_id)
 
         self.jobs[job_id] = {"task": asyncio.create_task(self._run_background_job(
             job_id, tool_call, tools, hooks, parallel_group_id, coordinator)), "call_id": tool_call.id,
-                             "tool_call": tool_call.model_dump(), "receipt": receipt, "status": "pending"}
+                             "tool_call": tool_call.model_dump(), "receipt": receipt, "status": "pending",
+                             "parallel_group_id": parallel_group_id}
         self._tool_calls_this_turn += 1
         await runtime.emit("job.queued", job_id=job_id, call_id=tool_call.id, tool=tool_call.name)
         return tool_call.id, tool_call.name, self.jobs[job_id]["receipt"]
@@ -870,7 +872,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         for identity, job, call, mounted in resumed:
             job.update(status="pending", continuation=None, started=False)
             job["task"] = asyncio.create_task(self._run_background_job(
-                identity, call, mounted, hooks, None, coordinator))
+                identity, call, mounted, hooks, job.get("parallel_group_id"), coordinator))
 
     async def _job_returned(self, job_id, result, outcome, injections=(), *, deliver):
         job = self.jobs[job_id]
