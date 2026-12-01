@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from amplifier_core import HookResult
 from amplifier_module_loop_streaming import StreamingOrchestrator, ConversationProviderPin
 from amplifier_module_loop_streaming.media import initialize_media_consumer
+from amplifier_module_loop_streaming.suspension import ExecutionSuspended
 from .runtime import Input, observation
 from .provenance import InputContext, ContinuationContext, input_metadata
 from .job_store import serialize_result
@@ -50,11 +51,15 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             return activation is None or activation.current_valid is True
         self.approved_dispatch.validate_context = dispatch_context_valid
 
-    async def _execute_guarded_goal(self, prompt, context, providers, tools, hooks, coordinator):
+    async def _execute_guarded_goal(self, prompt, context, providers, tools, hooks, coordinator, *, resume=None):
         # An explicit input always receives its first turn. Only automatic goal
         # continuations consult the host at the last safe admission boundary.
-        token = _GOAL_SCOPE.set({"coordinator": coordinator, "turns": 0, "result": ""})
+        goal_resume = resume is not None and resume.get("phase") == "goal"
+        token = _GOAL_SCOPE.set({"coordinator": coordinator, "turns": int(goal_resume),
+                                 "result": (resume.get("goal_loop") or {}).get("response", "") if goal_resume else ""})
         try:
+            if resume is not None:
+                return await super().resume(resume, context, providers, tools, hooks, coordinator)
             return await super().execute(prompt, context, providers, tools, hooks, coordinator)
         finally:
             _GOAL_SCOPE.reset(token)
@@ -297,6 +302,12 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         from .scope import LIVE_OWNER
         native = self._select_provider(providers)
         native = native if getattr(native, "native_bundle_live", False) else None
+        suspension_owner = coordinator.get_capability("execution.suspension")
+        runtime.pause_supported = lambda: (native is None and not self.jobs
+            and callable(getattr(suspension_owner, "requested", None))
+            and callable(getattr(suspension_owner, "checkpoint", None))
+            and callable(coordinator.get_capability("execution.resume"))
+            and callable(coordinator.get_capability("live.suspend")))
         runtime.anchored_steering_mode = "unavailable" if native else "request_boundary"
         runtime.steering_wake = lambda: self.steer(_WAKE)
         coordinator.register_capability("live.steering", {"version": 1,
@@ -333,7 +344,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         unregister = [hooks.register(event, observe, name="live-manager-" + event)
                       for event in ("content_block:end", "llm:stream_block_delta", "tool:pre", "tool:post", "tool:error")]
 
-        async def turn(command, *, continuation=False):
+        async def turn(command, *, continuation=False, resume=None):
             activation = coordinator.get_capability("live.activation")
             activation_token = None
             owner_token = LIVE_OWNER.set(self)
@@ -341,9 +352,10 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             try:
                 if activation:
                     activation_token = activation.bind(command.activation)
-                await self._synchronize_job_results(context)
+                if resume is None:
+                    await self._synchronize_job_results(context)
                 turn_context = context
-                if continuation:
+                if continuation or resume is not None:
                     turn_context = ContinuationContext(context)
                 else:
                     await runtime.emit("input.delivered", input_id=command.id,
@@ -353,8 +365,11 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     turn_context = InputContext(turn_context, self._text(command), command)
                 stage = "manager_turn"
                 result = await self._execute_guarded_goal(
-                    "" if continuation else self._text(command), turn_context, providers, tools, hooks, coordinator)
+                    "" if continuation or resume is not None else self._text(command),
+                    turn_context, providers, tools, hooks, coordinator, resume=resume)
                 await runtime.inbox.put(("bundle_turn", (result, None)))
+            except ExecutionSuspended as paused:
+                await runtime.inbox.put(("bundle_suspended", (command, paused.continuation)))
             except asyncio.CancelledError:
                 # Cancellation can originate inside a provider, hook or host
                 # admission guard, without a Stop command in the live inbox.
@@ -378,10 +393,19 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                 await registration.refresh()
             if registration_ready:
                 registration_ready()
+            restored = coordinator.get_capability("live.suspended_execution")
+            if restored is not None:
+                if prompt or not runtime.pause_supported():
+                    raise ValueError("This mount cannot restore the suspended root execution")
+                from .suspension import restore
+                restore(self, restored)
             await runtime.emit("session.ready", mode="configured_bundle", native=bool(native),
                 steering="native" if native else "request_boundary", async_tools="native" if native else "delegate_job_handles" if
                 self.config.get("background_delegate") else "none",
                 providers=list(providers), tools=list(tools), agents=len(coordinator.config.get("agents", {})))
+            if restored is not None:
+                await runtime.emit("session.suspended", epoch=runtime.pause_epoch,
+                                   generation_id=runtime.generation["id"])
             for job_id, job in self.jobs.items():
                 if job.get("recovered"):
                     await runtime.emit("job.recovered", job_id=job_id, call_id=job["call_id"],
@@ -389,9 +413,9 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             if prompt:
                 self.pending.append(Input("user", prompt))
             while True:
-                if active is None and self.pending:
+                if active is None and self.pending and not runtime.pause_epoch:
                     await self._hold_anchored("generation-ended")
-                if active is None and self.pending and runtime.inbox.empty():
+                if active is None and self.pending and runtime.inbox.empty() and not runtime.pause_epoch:
                     command = self.pending.popleft()
                     # Publish busy state before scheduling so host retirement
                     # cannot mistake a dequeued turn for an idle owner.
@@ -400,9 +424,21 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     active = asyncio.create_task(turn(command))
                     completion_deferred = False
                     idle = False
-                if active is None and not self.pending and not self._active_jobs() and runtime.inbox.empty() and not idle:
+                if (active is None and not self.pending and not self._active_jobs()
+                        and runtime.inbox.empty() and not idle and not runtime.pause_epoch):
                     idle = True
                     await runtime.emit("session.idle", text=last)
+                if (runtime.pause_epoch and runtime.suspended is not None and active is None
+                        and runtime.inbox.empty() and not runtime.pause_ready and not runtime.stop_requested):
+                    from .suspension import snapshot
+                    saved = snapshot(self)
+                    save = coordinator.get_capability("live.suspend")
+                    if not callable(save) or await save(saved) is not True:
+                        raise RuntimeError("Live suspension checkpoint was not acknowledged")
+                    if not runtime.stop_requested:
+                        runtime.pause_ready = True
+                        await runtime.emit("session.suspended", epoch=runtime.pause_epoch,
+                                           generation_id=runtime.generation["id"])
                 event = await runtime.inbox.get()
                 kind, value = event
                 if kind == "child_event":
@@ -443,10 +479,37 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             exc.add_note("Callback rejection observation failed: " + type(notice_error).__name__)
                         raise
                 try:
-                    if kind == "input":
+                    if kind == "execution_pause":
+                        continue  # The native owner decides when its boundary is saved.
+                    elif kind == "execution_release":
+                        runtime._paused(value)
+                        status = "paused"
+                        break
+                    elif kind == "execution_resume":
+                        if value != runtime.pause_epoch or not runtime.pause_ready or runtime.stop_requested:
+                            await runtime.emit("session.resume_refused", epoch=value)
+                            continue
+                        from .suspension import bind_pending, input_from
+                        saved = runtime.suspended
+                        current_activation = activation.current() if activation else None
+                        command = input_from(saved["command"], current_activation)
+                        bind_pending(self, current_activation)
+                        runtime.pause_epoch, runtime.suspended, runtime.pause_ready = None, None, False
+                        active = asyncio.create_task(turn(command, resume=saved["continuation"]))
+                        idle = False
+                        await runtime.emit("session.resuming", epoch=value)
+                    elif kind == "bundle_suspended":
+                        await active
+                        command, frame = value
+                        active = None
+                        if runtime.pause_epoch is None:
+                            raise RuntimeError("Native suspension requires a live pause request")
+                        from .suspension import input_data
+                        runtime.suspended = {"command": input_data(command), "continuation": frame}
+                    elif kind == "input":
                         runtime.queued_inputs -= 1
                         if value.kind == "stop":
-                            status = "cancelled" if value.target=="cancel" or active or self._active_jobs() else "completed"
+                            status = "cancelled" if value.target=="cancel" or active or runtime.suspended or self._active_jobs() else "completed"
                             break
                         if value.kind == "cancel_job":
                             self._validate_input_activation(value)
@@ -526,7 +589,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         pending = [command for command in [*self.pending, *runtime.pending_steering]
                                    if command.target_generation_id == runtime.generation['id']
                                    or (command.target_generation_id is None and command.kind in {"user", "steer"})]
-                        if (pending and not runtime.stop_requested
+                        if (pending and not runtime.pause_epoch and not runtime.stop_requested
                                 and not coordinator.cancellation.is_cancelled and not self._budget_exhausted):
                             active = asyncio.create_task(turn(pending[0], continuation=True))
                             completion_deferred = False
@@ -545,6 +608,9 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         await runtime.emit("generation.finished", text=final_content if isinstance(final_content, str) else "",
                             active_job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
                             disposition="manager_turn_finished")
+                        # Finishing before a native boundary leaves no execution
+                        # to resume. The ordinary completion is authoritative.
+                        runtime.pause_epoch = None
                     elif kind == "bundle_job":
                         await self._job_returned(*value, deliver=True)
                     elif kind in {"child_event", "child_report"}:
@@ -568,9 +634,10 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             if active:
                 active.cancel()
                 await asyncio.gather(active, return_exceptions=True)
-            await self._hold_anchored("session-closing")
-            while self.pending:
-                await self._hold_input(self.pending.popleft(), "session-closing", failed_generation_id)
+            if status != "paused":
+                await self._hold_anchored("session-closing")
+                while self.pending:
+                    await self._hold_input(self.pending.popleft(), "session-closing", failed_generation_id)
             self._boundary_pending = False
             for job in self.jobs.values():
                 if not job["task"].done():
@@ -592,7 +659,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     await runtime.emit("persistence.failed", error_type=value)
             if active:
                 await runtime.emit("generation.detached", cancellation="unconfirmed")
-            for identity, outcome in list(runtime.steering_outcomes.items()):
+            for identity, outcome in list(runtime.steering_outcomes.items()) if status != "paused" else []:
                 if outcome["disposition"] == "queued":
                     await runtime.emit("steering.unknown", input_id=identity,
                         target_generation_id=outcome["generationId"], reason="injection-disposition-unconfirmed")
@@ -601,7 +668,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     remove()
             checkpoint = coordinator.get_capability("live.checkpoint")
             activation = coordinator.get_capability("live.activation")
-            if checkpoint and (not activation or activation.current_valid):
+            if status != "paused" and checkpoint and (not activation or activation.current_valid):
                 try:
                     await self._synchronize_job_results(context)
                     await asyncio.wait_for(checkpoint(status), 2)
@@ -609,6 +676,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     await runtime.emit("persistence.failed", error_type=type(exc).__name__)
             await runtime.emit("session.closed", status=status)
             runtime.anchored_steering_mode = None
+            runtime.pause_supported = None
             self.running, self.runtime = False, None
         return json.dumps({"worker_status":status,"last_report":last,"effects":"not_rolled_back"}) if coordinator.get_capability("live.child") and status!="completed" else last
 

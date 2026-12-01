@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  # Qualify the exact waiting-compaction source graph, including interruption and Stop.
-  LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@571f6869707126bbc88c73304f6802baa6b38911
+  # Qualify native suspension and waiting compaction against this exact engine.
+  LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@5022b3c8f1fe767309c7c165dc252ea5473a8938
   CONTEXT_MANAGED_CANDIDATE: git+https://github.com/microsoft/amplifier-bundle-context-managed@d04fae3049b7fa7da47eb0e0271c0bf06669cb62#subdirectory=modules/context-managed
 jobs:
   test:

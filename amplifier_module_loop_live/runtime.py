@@ -70,6 +70,41 @@ class Runtime:
         self.steering_closed = False
         self.stop_requested = False
         self._maintenance = None
+        self.pause_epoch = None
+        self.suspended = None
+        self.pause_ready = False
+        self.pause_supported = None
+
+    async def request_pause(self, epoch):
+        """Close admission; only the native execution can prove a boundary."""
+        if not isinstance(epoch, str) or not 1 <= len(epoch) <= 128:
+            raise ValueError("A bounded pause identity is required")
+        if self.closed or self.stop_requested:
+            raise RuntimeError("Session is stopping or closed")
+        if self.pause_epoch == epoch:
+            return
+        if self.pause_epoch is not None:
+            raise RuntimeError("A different pause owns this runtime")
+        if (not self.generation or self.generation.get("initial_input_id") not in self.accepted
+                or not callable(self.pause_supported) or not self.pause_supported()):
+            raise RuntimeError("This execution does not support root suspension")
+        self.pause_epoch = epoch
+        self.inbox.put_nowait(("execution_pause", epoch))
+        await self.emit("session.pause_requested", epoch=epoch)
+
+    def _paused(self, epoch):
+        if (self.closed or self.stop_requested or self.pause_epoch != epoch
+                or not self.pause_ready):
+            raise RuntimeError("Paused execution changed or has not settled")
+
+    async def release_paused(self, epoch):
+        self._paused(epoch)
+        self.inbox.put_nowait(("execution_release", epoch))
+
+    async def resume_paused(self, epoch):
+        """Request the original turn; execution.resume owns actual admission."""
+        self._paused(epoch)
+        self.inbox.put_nowait(("execution_resume", epoch))
 
     async def request_maintenance(self, request_id, generation_id):
         """Wake an existing wait once, without admitting input or starting work.
@@ -134,6 +169,8 @@ class Runtime:
             return command.id
         if self.stop_requested and command.kind not in {"stop", "cancel_job"}:
             raise RuntimeError("Session is stopping and no longer accepts work")
+        if self.pause_epoch and command.kind in {"user", "steer", "service"}:
+            raise RuntimeError("New work is held while execution is paused")
         if command.target_generation_id is not None:
             if command.kind != "steer" or not isinstance(command.target_generation_id, str) or not 1 <= len(command.target_generation_id) <= 128:
                 raise ValueError("A bounded generation anchor is only valid for steering")

@@ -199,6 +199,12 @@ evaluator. False clears the goal and returns the last response without submittin
 a new model request. Exceptions fail closed. The initial turn for an explicit
 input always runs; this guard does not cancel current work, replay input, grant
 permissions, or create a second scheduler. Hosts own durable pause/resume state.
+
+Participating hosts can also preserve and explicitly resume an accepted root
+generation through the engine's native continuation. See
+[root execution suspension](docs/execution-suspension.md) for the host boundary
+and current provider, delegate and live-job limitations.
+
 ## Contributing
 
 > [!NOTE]
