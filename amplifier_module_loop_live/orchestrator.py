@@ -285,6 +285,10 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                 result=await self._execute_guarded_goal(prompt, context, providers, tools, hooks, coordinator)
                 self.host.finite_finished(finite_scope, coordinator, "completed", result)
                 return result
+            except ExecutionSuspended:
+                # The host still owns teardown and acknowledgement. A native
+                # checkpoint is neither a failed child nor a terminal result.
+                raise
             except BaseException as exc:
                 self.host.finite_finished(finite_scope, coordinator, "cancelled" if isinstance(exc,asyncio.CancelledError) else "error")
                 raise

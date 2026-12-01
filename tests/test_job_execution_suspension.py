@@ -14,6 +14,7 @@ from amplifier_module_loop_streaming.suspension import ExecutionSuspended, ToolE
 from amplifier_module_tool_delegate import DelegateTool
 
 from amplifier_module_loop_live.job_store import JobStore
+from amplifier_module_loop_live.host import HostAdapter
 from amplifier_module_loop_live.runtime import Input, Runtime
 from test_execution_suspension import Effect, Owner, Provider, close
 
@@ -29,6 +30,7 @@ class Children:
         self.root, self.runtime = Path(root), runtime
         self.provider, self.effect, self.counts = provider, effect, counts
         self.active = set()
+        self.terminal = []
         self.cancelled = set()
         self.admit_cancel = True
         self.checkpointed, self.finish_teardown = asyncio.Event(), asyncio.Event()
@@ -39,11 +41,16 @@ class Children:
         child_root = self.root / identity
         child_root.mkdir(exist_ok=True)
         session = AmplifierSession({"session": {
-            "orchestrator": {"module": "loop-streaming", "config": {"min_delay_between_calls_ms": 0}},
+            "orchestrator": {"module": "loop-live", "config": {"min_delay_between_calls_ms": 0}},
             "context": {"module": "context-simple"}}, "providers": []}, session_id=identity)
         await session.initialize()
         self.active.add(identity)
         coordinator, paused = session.coordinator, None
+        terminal = self.terminal
+        class FiniteHost(HostAdapter):
+            def finite_finished(self, scope, coordinator, status, result=""):
+                terminal.append((identity, status))
+        coordinator.register_capability("live.host", FiniteHost())
         await coordinator.mount("providers", self.provider, name="fixture")
         await coordinator.mount("tools", self.effect, name="effect")
         context = coordinator.get("context")
@@ -189,6 +196,7 @@ async def pause_child(state, provider, child_provider):
     await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
     await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
     assert not state.children.active
+    assert not state.children.terminal
     assert state.ledger.rows["original-call"]["status"] == "paused"
     assert state.loop.jobs[job_id]["task"].done()
     return job_id, generation
