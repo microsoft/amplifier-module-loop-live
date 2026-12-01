@@ -69,46 +69,41 @@ class Runtime:
         self.steering_wake = None
         self.steering_closed = False
         self.stop_requested = False
-        self._maintenance = None
+        self.pause_epoch = None
+        self.suspended = None
+        self.pause_ready = False
+        self.pause_supported = None
 
-    async def request_maintenance(self, request_id, generation_id):
-        """Wake an existing wait once, without admitting input or starting work.
+    async def request_pause(self, epoch):
+        """Hold execution; input admission stays with the existing queues."""
+        if not isinstance(epoch, str) or not 1 <= len(epoch) <= 128:
+            raise ValueError("A bounded pause identity is required")
+        if self.closed or self.stop_requested:
+            raise RuntimeError("Session is stopping or closed")
+        if self.pause_epoch == epoch:
+            return
+        if self.pause_epoch is not None:
+            raise RuntimeError("A different pause owns this runtime")
+        if (not self.generation or self.generation.get("initial_input_id") not in self.accepted
+                or not callable(self.pause_supported) or not self.pause_supported()):
+            raise RuntimeError("This execution does not support root suspension")
+        self.pause_epoch = epoch
+        self.inbox.put_nowait(("execution_pause", epoch))
+        await self.emit("session.pause_requested", epoch=epoch)
 
-        The host owns the maintenance instruction and its saved boundary. This
-        marker only releases an in-flight wait in the named live generation.
-        It cannot suspend, cancel, finish or replay a delegate.
-        """
-        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 200:
-            raise ValueError("A bounded maintenance request identity is required")
-        if (not generation_id or self.closed or self.stop_requested
-                or (self.generation or {}).get("id") != generation_id):
-            return False
-        current = self._maintenance
-        if current:
-            if (current["id"], current["generation_id"]) != (request_id, generation_id):
-                raise ValueError("Another maintenance request owns this generation")
-            return True  # Observation never rearms an already consumed wake.
-        self._maintenance = {"id": request_id, "generation_id": generation_id, "consumed": False}
-        await self.emit("maintenance.requested", request_id=request_id,
-                        target_generation_id=generation_id)
-        return True
+    def _paused(self, epoch):
+        if (self.closed or self.stop_requested or self.pause_epoch != epoch
+                or self.suspended is None):
+            raise RuntimeError("Paused execution changed or has not settled")
 
-    def clear_maintenance(self, request_id):
-        if self._maintenance and self._maintenance["id"] == request_id:
-            self._maintenance = None
+    async def release_paused(self, epoch):
+        self._paused(epoch)
+        self.inbox.put_nowait(("execution_release", epoch))
 
-    def maintenance_pending(self, request_id=None):
-        current = self._maintenance
-        return bool(current and not current["consumed"] and not self.closed
-                    and not self.stop_requested
-                    and (self.generation or {}).get("id") == current["generation_id"]
-                    and (request_id is None or current["id"] == request_id))
-
-    def consume_maintenance(self):
-        if self.maintenance_pending():
-            self._maintenance["consumed"] = True
-            return self._maintenance["id"]
-        return None
+    async def resume_paused(self, epoch):
+        """Request the original turn; execution.resume owns actual admission."""
+        self._paused(epoch)
+        self.inbox.put_nowait(("execution_resume", epoch))
 
     async def submit(self, command: Input):
         if self.closed:
@@ -160,9 +155,18 @@ class Runtime:
         self.accepted[command.id] = command
         if command.kind == "stop":
             self.stop_requested = True
-            self._maintenance = None
         if command.target_generation_id is not None:
             self.steering_outcomes[command.id] = {"accepted": True, "inputId": command.id, "generationId": command.target_generation_id, "disposition": "queued"}
+            # Keep accepted attribution complete before any observation yields;
+            # a paused owner may save this queue while the sender awaits emit.
+            if command.id not in self.generation["accepted_input_ids"]:
+                self.generation["accepted_input_ids"].append(command.id)
+        if self.pause_epoch:
+            self.pause_ready = False
+            if direct:
+                # Direct steering normally wakes only the turn. A suspended
+                # turn also needs its inbox owner to save the updated envelope.
+                self.inbox.put_nowait(("execution_pause", self.pause_epoch))
         await self.emit("input.accepted", input_id=command.id, kind=command.kind,
                         source=command.source, target=command.target)
         if direct:
@@ -188,7 +192,6 @@ class Runtime:
         # Optional portable generation correlation. A generation is one finite
         # manager turn; it may finish while delegated jobs are still running.
         if event_type == "generation.started":
-            self._maintenance = None
             self.steering_closed = False
             self.generation = {"id": data["generation_id"], "initial_input_id": data.get("initial_input_id"), "input_ids": [], "accepted_input_ids": []}
         generation = self.generation
@@ -229,7 +232,6 @@ class Runtime:
             self.changed.notify_all()
         if event_type in {"generation.finished", "generation.failed", "generation.detached"}:
             self.generation = None
-            self._maintenance = None
         return event
 
     async def wait_for(self, predicate, timeout=30):

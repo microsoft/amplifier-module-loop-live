@@ -183,10 +183,11 @@ class JobStore:
             raise
         self.rows[row["call_id"]] = row
 
-    def begin(self, call, job_id, receipt, native_call=None):
+    def begin(self, call, job_id, receipt, native_call=None, *, parallel_group_id=None):
         if call.id in self.rows:
             raise RuntimeError("Saved tool call identity cannot be dispatched again")
         self._write({"version": 1, "job_id": job_id, "call_id": call.id, "tool_call": call.model_dump(),
+                     "parallel_group_id": parallel_group_id,
                      "native_call": native_call, "receipt": receipt, "status": "pending"})
 
     def finish(self, call_id, result, outcome):
@@ -194,6 +195,27 @@ class JobStore:
         if row["status"] != "pending":
             raise RuntimeError("Saved job already has a terminal report")
         self._write({**row, "status": outcome, "result": serialize_result(result, outcome)})
+
+    def suspend(self, call_id, continuation):
+        from amplifier_module_loop_streaming.suspension import canonical_copy
+        row = self.rows[call_id]
+        if row["status"] != "pending":
+            raise RuntimeError("Only a pending job can suspend")
+        self._write({**row, "status": "paused", "continuation": canonical_copy(continuation)})
+
+    def resume_paused(self, call_id, continuation):
+        row = self.rows[call_id]
+        if row["status"] != "paused" or row.get("continuation") != continuation:
+            raise RuntimeError("Job continuation changed or was already consumed")
+        # A crash after this claim is uncertainty, never permission to replay.
+        self._write({**row, "status": "pending", "continuation": None})
+
+    def cancel_paused(self, call_id, continuation):
+        row = self.rows[call_id]
+        if row["status"] != "paused" or row.get("continuation") != continuation:
+            raise RuntimeError("Job continuation changed before cancellation")
+        self._write({**row, "status": "cancelled", "continuation": None,
+                     "result": serialize_result(None, "cancelled")})
 
     def recover(self, transcript):
         """Reconcile saved evidence without redispatching work.
@@ -207,6 +229,8 @@ class JobStore:
         recovered = []
         for identity, original in list(self.rows.items()):
             row = original
+            if row["status"] == "paused":
+                continue  # Only explicit native admission may continue this job.
             changed = False
             if row["status"] == "pending":
                 row = {**row, "status": "interrupted", "result": json.dumps({

@@ -71,7 +71,9 @@ class JobControl:
             if job is None:
                 raise ValueError("Unknown job_id in this session")
             reason = None
-            if action == "cancel" and not job["task"].done():
+            if action == "cancel" and job.get("status") == "paused":
+                await self.loop.cancel_paused_job(job)
+            elif action == "cancel" and not job["task"].done():
                 self.loop.cancel_job(job)
                 job["status"] = "cancel_requested"
                 await self.loop.runtime.emit("job.cancel_requested", job_id=identity, call_id=job["call_id"])
@@ -79,11 +81,11 @@ class JobControl:
                 runtime = self.loop.runtime
                 cursor = runtime.sequence
                 # Input or reports already queued must also release the wait.
-                if (self.loop.pending
+                if runtime.pause_epoch:
+                    reason = "paused"
+                elif (self.loop.pending
                         or runtime.pending_steering or runtime.queued_inputs):
                     reason = "input_pending"
-                elif runtime.consume_maintenance():
-                    reason = "maintenance"
                 else:
                     # A long-lived manager may never finish its active goal.
                     # Offer this actual idle interval to the request owner's
@@ -92,21 +94,12 @@ class JobControl:
                     maintain = getattr(self.loop, "schedule_waiting_context_maintenance", None)
                     if callable(maintain):
                         maintain()
-                    while True:
-                        event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
-                            e["type"] in {"input.accepted", "input.queued"} or
-                            e["type"] in {"job.returned", "job.failed", "job.cancelled"} or
-                            e["type"] == "maintenance.requested" and
-                            runtime.maintenance_pending(e.get("request_id"))), None)
-                        if event["type"] == "maintenance.requested":
-                            if not runtime.consume_maintenance():
-                                cursor = event["sequence"]
-                                continue  # Stop/removal won before consumption.
-                            reason = "maintenance"
-                        else:
-                            reason = ("input_pending" if event["type"] in {"input.accepted", "input.queued"} else
-                                      "settled" if event.get("job_id") == identity else "other_job_settled")
-                        break
+                    event = await runtime.wait_for(lambda e: e["sequence"] > cursor and (
+                        e["type"] in {"input.accepted", "input.queued", "job.returned", "job.failed", "job.cancelled"} or
+                        e["type"] == "session.pause_requested" and runtime.pause_epoch), None)
+                    reason = ("paused" if event["type"] == "session.pause_requested" else
+                              "input_pending" if event["type"] in {"input.accepted", "input.queued"} else
+                              "settled" if event.get("job_id") == identity else "other_job_settled")
             result = self.snapshot(identity, job, input.get("offset", 0), input.get("limit", 4000))
             if reason:
                 result["wake_reason"] = reason

@@ -67,14 +67,10 @@ outcome known while answering new messages, and rejects stale publication if
 its source or pending operations changed. Older engines without the optional hook
 retain the same waiting behavior.
 
-A host performing cooperative maintenance can call
-`await runtime.request_maintenance(request_id, generation_id)` for the exact
-active generation. This wakes `live_job.wait` once with `wake_reason="maintenance"`,
-including a request registered immediately before the wait. Repeating the same
-request never rearms it. `runtime.clear_maintenance(request_id)`, Stop, or the
-generation ending invalidates the marker. It admits no input, starts no turn,
-and neither cancels nor resumes a job. The host owns any save/return instruction,
-child coordination and persistence; this is not a native suspension protocol.
+Native pause replaces the former updater-specific maintenance wake. A paused
+wait reports the same job and its unsettled state; the execution owner saves a
+native continuation before another model request. No save/return prompt or
+replacement delegate is needed.
 
 Runtime history is bounded observation, not a replay log. Saved interrupted jobs
 are evidence and are never automatically dispatched again.
@@ -199,6 +195,12 @@ evaluator. False clears the goal and returns the last response without submittin
 a new model request. Exceptions fail closed. The initial turn for an explicit
 input always runs; this guard does not cancel current work, replay input, grant
 permissions, or create a second scheduler. Hosts own durable pause/resume state.
+
+Participating hosts can also preserve and explicitly resume an accepted root
+generation through the engine's native continuation. See
+[execution suspension](docs/execution-suspension.md) for the existing child/job
+owners, host acknowledgement boundary and unsupported execution modes.
+
 ## Contributing
 
 > [!NOTE]
