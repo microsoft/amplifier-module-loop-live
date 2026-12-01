@@ -143,8 +143,7 @@ async def test_pause_release_fresh_core_remount_explicit_resume_same_generation(
         await runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
         assert effect.count == 0 and provider.requests.empty()
         assert runtime.generation["id"] == generation
-        with pytest.raises(RuntimeError, match="held"):
-            await runtime.submit(Input("user", "old browser new send"))
+        assert await runtime.submit(Input("user", "original request", id="original-input")) == "original-input"
         await runtime.release_paused("maintenance-epoch")
         await asyncio.wait_for(task, 3)
         assert runtime.events[-1]["type"] == "session.closed"
@@ -315,6 +314,145 @@ async def test_pending_input_keeps_identity_and_new_writer_after_remount(tmp_pat
         await close(session, runtime, task)
 
 
+@pytest.mark.parametrize("timing", ["requested", "suspended"])
+@pytest.mark.parametrize("kind", ["user", "steer", "anchored", "service"])
+async def test_pause_keeps_input_admission_and_remount_delivers_once(tmp_path, timing, kind):
+    from test_activation import Ownership
+    provider, effect = Provider(), Effect()
+    first_owner = Ownership()
+    first_activation = first_owner.activate()
+    session, runtime, task = await start(tmp_path, provider, effect, ownership=first_owner)
+    try:
+        await runtime.submit(Input("user", "original request", id="original-input", activation=first_activation))
+        await provider.request()
+        generation = runtime.generation["id"]
+        await runtime.request_pause("pause")
+        if timing == "suspended":
+            await provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
+            await runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        cursor = runtime.sequence
+        command = Input("steer" if kind == "anchored" else kind, "additional direction",
+            id="additional-input", activation=first_activation,
+            source="fixture-service" if kind == "service" else "user",
+            target_generation_id=generation if kind == "anchored" else None)
+        assert await runtime.submit(command) == command.id
+        assert not runtime.pause_ready
+        if timing == "requested":
+            await provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
+        await runtime.wait_for(lambda e: e["type"] == "session.suspended" and e["sequence"] > cursor, 3)
+        messages = await session.coordinator.get("context").get_messages()
+        assert "additional direction" not in json.dumps(messages)
+        assert effect.count == 0 and provider.requests.empty()
+        saved = json.loads((tmp_path / "live.json").read_text())
+        queued = saved["steering"] if kind == "anchored" else saved["pending"]
+        assert [row["id"] for row in queued] == [command.id]
+        if kind == "anchored":
+            assert saved["steering_outcomes"][command.id]["disposition"] == "queued"
+            assert saved["generation"]["accepted_input_ids"] == [command.id]
+        await runtime.release_paused("pause")
+        await asyncio.wait_for(task, 3)
+    finally:
+        await close(session, runtime, task)
+    first_owner.release(first_activation)
+    second_owner = Ownership()
+    second_owner.activate()
+    session, runtime, task = await start(tmp_path, provider, effect, restored=True, ownership=second_owner)
+    try:
+        assert await runtime.submit(command) == command.id  # Receipt read does not enqueue again.
+        await runtime.resume_paused("pause")
+        request = await provider.request()
+        assert str(request.messages).count("original request") == 1
+        assert str(request.messages).count("additional direction") == 1
+        assert effect.count == 1
+        await provider.reply("finished")
+        finished = await runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        assert finished["generation_id"] == generation
+        assert finished["input_ids"] == ["original-input", command.id]
+        if kind == "anchored":
+            assert runtime.steering_outcomes[command.id]["disposition"] == "applied"
+        assert not any(e["type"] == "generation.started" for e in runtime.events)
+    finally:
+        await close(session, runtime, task)
+
+
+async def test_input_during_checkpoint_requires_an_acknowledged_updated_envelope(tmp_path):
+    provider, effect = Provider(), Effect()
+    session, runtime, task = await start(tmp_path, provider, effect)
+    saving, release_save = asyncio.Queue(), asyncio.Queue()
+    save = session.coordinator.get_capability("live.suspend")
+    async def delayed(envelope):
+        await saving.put(envelope)
+        await release_save.get()
+        return await save(envelope)
+    session.coordinator.register_capability("live.suspend", delayed)
+    try:
+        await runtime.submit(Input("user", "original request", id="original-input"))
+        await provider.request()
+        generation = runtime.generation["id"]
+        await runtime.request_pause("pause")
+        await provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
+        first = await asyncio.wait_for(saving.get(), 3)
+        await runtime.submit_steering(Input("steer", "direction during save", id="during-save"), generation)
+        release_save.put_nowait(True)
+        second = await asyncio.wait_for(saving.get(), 3)
+        assert not runtime.pause_ready
+        assert not any(e["type"] == "session.suspended" for e in runtime.events)
+        assert first["turn"] == second["turn"]
+        assert [row["id"] for row in second["steering"]] == ["during-save"]
+        release_save.put_nowait(True)
+        await runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        assert effect.count == 0 and provider.requests.empty()
+        await runtime.release_paused("pause")
+        await asyncio.wait_for(task, 3)
+        assert json.loads((tmp_path / "live.json").read_text()) == second
+    finally:
+        await close(session, runtime, task)
+
+
+@pytest.mark.parametrize("input_first", [False, True])
+@pytest.mark.parametrize("action", ["release", "resume"])
+async def test_queued_control_waits_for_latest_accepted_steering_checkpoint(tmp_path, input_first, action):
+    provider, effect = Provider(), Effect()
+    session, runtime, task = await start(tmp_path, provider, effect)
+    entered, finish_save = asyncio.Event(), asyncio.Event()
+    try:
+        await runtime.submit(Input("user", "original request", id="original-input"))
+        await provider.request()
+        generation = runtime.generation["id"]
+        await runtime.request_pause("pause")
+        await provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
+        await runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        save = session.coordinator.get_capability("live.suspend")
+        async def delayed(envelope):
+            entered.set()
+            await finish_save.wait()
+            return await save(envelope)
+        session.coordinator.register_capability("live.suspend", delayed)
+        control = getattr(runtime, action + "_paused")
+        if not input_first:
+            await control("pause")
+        await runtime.submit_steering(Input("steer", "direction before release", id="before-release"), generation)
+        if input_first:
+            await control("pause")
+        await asyncio.wait_for(entered.wait(), 3)
+        assert not task.done() and not runtime.closed and not runtime.pause_ready
+        assert effect.count == 0 and provider.requests.empty()
+        finish_save.set()
+        if action == "release":
+            await asyncio.wait_for(task, 3)
+            assert runtime.events[-1]["status"] == "paused"
+        else:
+            request = await provider.request()
+            assert effect.count == 1
+            assert str(request.messages).count("direction before release") == 1
+            await provider.reply("finished")
+            await runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        saved = json.loads((tmp_path / "live.json").read_text())
+        assert [row["id"] for row in saved["steering"]] == ["before-release"]
+    finally:
+        await close(session, runtime, task)
+
+
 async def test_turn_finishing_during_pause_has_no_continuation_to_replay(tmp_path):
     provider, effect = Provider(), Effect()
     session, runtime, task = await start(tmp_path, provider, effect)
@@ -331,7 +469,46 @@ async def test_turn_finishing_during_pause_has_no_continuation_to_replay(tmp_pat
         await close(session, runtime, task)
 
 
-async def test_stop_during_live_checkpoint_never_announces_paused_or_dispatches(tmp_path):
+@pytest.mark.parametrize("kind", ["steer", "anchored", "service"])
+async def test_response_finishing_with_input_pauses_its_normal_next_boundary(tmp_path, kind):
+    provider, effect = Provider(), Effect()
+    session, runtime, task = await start(tmp_path, provider, effect)
+    try:
+        await runtime.submit(Input("user", "original request", id="original-input"))
+        await provider.request()
+        generation = runtime.generation["id"]
+        await runtime.request_pause("pause")
+        await runtime.submit(Input("steer" if kind == "anchored" else kind,
+            "additional direction", id="additional-input",
+            source="fixture-service" if kind == "service" else "user",
+            target_generation_id=generation if kind == "anchored" else None))
+        await provider.reply("first response finished")
+        await runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        assert provider.requests.empty() and effect.count == 0
+        assert runtime.suspended["continuation"]["phase"] == "provider"
+        assert not any(e["type"] == "generation.finished" for e in runtime.events)
+        await runtime.release_paused("pause")
+        await asyncio.wait_for(task, 3)
+    finally:
+        await close(session, runtime, task)
+    session, runtime, task = await start(tmp_path, provider, effect, restored=True)
+    try:
+        await runtime.resume_paused("pause")
+        request = await provider.request()
+        for content in ("original request", "additional direction", "first response finished"):
+            assert str(request.messages).count(content) == 1
+        await provider.reply("finished with steering")
+        finished = await runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        assert finished["generation_id"] == generation
+        assert finished["input_ids"] == ["original-input", "additional-input"]
+        if kind == "anchored":
+            assert runtime.steering_outcomes["additional-input"]["disposition"] == "applied"
+    finally:
+        await close(session, runtime, task)
+
+
+@pytest.mark.parametrize("queued_resume", [False, True])
+async def test_stop_during_live_checkpoint_never_announces_paused_or_dispatches(tmp_path, queued_resume):
     provider, effect = Provider(), Effect()
     session, runtime, task = await start(tmp_path, provider, effect)
     entered, finish_save = asyncio.Event(), asyncio.Event()
@@ -347,6 +524,8 @@ async def test_stop_during_live_checkpoint_never_announces_paused_or_dispatches(
         await runtime.request_pause("pause")
         await provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
         await asyncio.wait_for(entered.wait(), 3)
+        if queued_resume:
+            await runtime.resume_paused("pause")
         await runtime.submit(Input("stop"))
         finish_save.set()
         await asyncio.wait_for(task, 3)

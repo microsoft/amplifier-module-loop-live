@@ -76,7 +76,7 @@ class Runtime:
         self.pause_supported = None
 
     async def request_pause(self, epoch):
-        """Close admission; only the native execution can prove a boundary."""
+        """Hold execution; input admission stays with the existing queues."""
         if not isinstance(epoch, str) or not 1 <= len(epoch) <= 128:
             raise ValueError("A bounded pause identity is required")
         if self.closed or self.stop_requested:
@@ -94,7 +94,7 @@ class Runtime:
 
     def _paused(self, epoch):
         if (self.closed or self.stop_requested or self.pause_epoch != epoch
-                or not self.pause_ready):
+                or self.suspended is None):
             raise RuntimeError("Paused execution changed or has not settled")
 
     async def release_paused(self, epoch):
@@ -169,8 +169,6 @@ class Runtime:
             return command.id
         if self.stop_requested and command.kind not in {"stop", "cancel_job"}:
             raise RuntimeError("Session is stopping and no longer accepts work")
-        if self.pause_epoch and command.kind in {"user", "steer", "service"}:
-            raise RuntimeError("New work is held while execution is paused")
         if command.target_generation_id is not None:
             if command.kind != "steer" or not isinstance(command.target_generation_id, str) or not 1 <= len(command.target_generation_id) <= 128:
                 raise ValueError("A bounded generation anchor is only valid for steering")
@@ -200,6 +198,16 @@ class Runtime:
             self._maintenance = None
         if command.target_generation_id is not None:
             self.steering_outcomes[command.id] = {"accepted": True, "inputId": command.id, "generationId": command.target_generation_id, "disposition": "queued"}
+            # Keep accepted attribution complete before any observation yields;
+            # a paused owner may save this queue while the sender awaits emit.
+            if command.id not in self.generation["accepted_input_ids"]:
+                self.generation["accepted_input_ids"].append(command.id)
+        if self.pause_epoch:
+            self.pause_ready = False
+            if direct:
+                # Direct steering normally wakes only the turn. A suspended
+                # turn also needs its inbox owner to save the updated envelope.
+                self.inbox.put_nowait(("execution_pause", self.pause_epoch))
         await self.emit("input.accepted", input_id=command.id, kind=command.kind,
                         source=command.source, target=command.target)
         if direct:

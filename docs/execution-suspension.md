@@ -24,21 +24,31 @@ Loop-live additionally uses:
   canonical history and native frame; asynchronously return `True` only after
   that save is confirmed. The envelope retains the original generation,
   accepted and pending inputs, steering dispositions and native continuation.
+  Later accepted input replaces this same envelope before release; the native
+  frame and canonical history stay unchanged while the execution is held.
 - `live.suspended_execution`: that acknowledged envelope on a fresh mount.
   Supply the matching canonical history before starting the root with an empty
   prompt. Restoration starts no model request or tool.
 
-`Runtime.request_pause(id)` closes new work admission immediately. Reading an
-already accepted input's receipt still works. Started ordinary tools settle;
-the engine saves its continuation before the live owner saves attribution.
+`Runtime.request_pause(id)` holds further execution. Legitimate new input and
+steering remain accepted by the existing queues, during both the pause request
+and confirmed suspension, and are applied at the normal resume boundary.
+Reading an already accepted input's receipt still works. Started ordinary tools
+settle; the engine saves its continuation before the live owner saves attribution.
 Only then does `session.suspended` confirm the boundary. If either save fails,
 no further model request or tool starts and no successful suspension is reported.
 A native frame alone, without an acknowledged live envelope, is not permission
-to reconstruct a root. A turn that finishes normally before suspension keeps
-its ordinary completion and has no continuation to replay.
+to reconstruct a root. A turn that finishes normally without pending input keeps
+its ordinary completion and has no continuation to replay. When accepted input
+requires the normal next turn, that turn pauses at its first native boundary
+before dispatch, retaining the same generation.
 
 After `session.suspended`, `release_paused(id)` closes with status `paused`,
 without reporting a finished or detached generation or rewriting its history.
+An input accepted after that confirmation requires a refreshed envelope. A
+queued release or resume waits for that save; a save in flight cannot confirm
+new input it did not contain. The host retains its ordinary durable input
+receipts until the latest envelope acknowledges their queued identities.
 `resume_paused(id)` requests the saved turn. `session.resuming` describes this
 request; it does not claim that native admission succeeded. The streaming
 engine calls `execution.resume` before dispatch and refuses changed history,

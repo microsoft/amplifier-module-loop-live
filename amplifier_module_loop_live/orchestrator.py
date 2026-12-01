@@ -126,6 +126,8 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
     async def _drain_steering(self, context, hooks, iteration):
         if self.runtime is None:
             return await super()._drain_steering(context, hooks, iteration)
+        if self.runtime.pause_epoch:
+            return 0
         await self._synchronize_job_results(context)
         # The base queue is a wake signal; our queue retains identities across
         # the base engine's turn-start and cancellation queue resets.
@@ -139,6 +141,8 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
         for _ in range(count):
             if self.runtime.stop_requested:
                 raise asyncio.CancelledError
+            if self.runtime.pause_epoch:
+                break
             command = self.pending[0]
             if command.target_generation_id is not None and (not self.runtime.generation or self.runtime.generation["id"] != command.target_generation_id):
                 self.pending.popleft()
@@ -314,6 +318,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
             "mode": runtime.anchored_steering_mode, "cancellable": False,
             "submit": runtime.submit_steering})
         active = None
+        paused_action = None
         completion_deferred = False
         failed_generation_id = None
         last = ""
@@ -369,6 +374,11 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     turn_context, providers, tools, hooks, coordinator, resume=resume)
                 await runtime.inbox.put(("bundle_turn", (result, None)))
             except ExecutionSuspended as paused:
+                if continuation:
+                    # Pending steering triggered this normal next boundary but
+                    # has not been delivered yet. Keep the accepted generation's
+                    # original command as its continuation owner.
+                    command = runtime.accepted[runtime.generation["initial_input_id"]]
                 await runtime.inbox.put(("bundle_suspended", (command, paused.continuation)))
             except asyncio.CancelledError:
                 # Cancellation can originate inside a provider, hook or host
@@ -432,14 +442,19 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         and runtime.inbox.empty() and not runtime.pause_ready and not runtime.stop_requested):
                     from .suspension import snapshot
                     saved = snapshot(self)
+                    accepted = len(runtime.accepted)
                     save = coordinator.get_capability("live.suspend")
                     if not callable(save) or await save(saved) is not True:
                         raise RuntimeError("Live suspension checkpoint was not acknowledged")
-                    if not runtime.stop_requested:
+                    if (not runtime.stop_requested and accepted == len(runtime.accepted)
+                            and runtime.inbox.empty()):
                         runtime.pause_ready = True
                         await runtime.emit("session.suspended", epoch=runtime.pause_epoch,
                                            generation_id=runtime.generation["id"])
-                event = await runtime.inbox.get()
+                if paused_action and runtime.pause_ready and runtime.inbox.empty():
+                    event, paused_action = paused_action, None
+                else:
+                    event = await runtime.inbox.get()
                 kind, value = event
                 if kind == "child_event":
                     # Public status is observation, not admission to execute or
@@ -479,6 +494,13 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             exc.add_note("Callback rejection observation failed: " + type(notice_error).__name__)
                         raise
                 try:
+                    if (kind in {"execution_release", "execution_resume"}
+                            and value == runtime.pause_epoch and not runtime.stop_requested
+                            and (not runtime.pause_ready or not runtime.inbox.empty())):
+                        # An input accepted after the control was queued belongs
+                        # to the same owner. Save it before fulfilling the control.
+                        paused_action = event
+                        continue
                     if kind == "execution_pause":
                         continue  # The native owner decides when its boundary is saved.
                     elif kind == "execution_release":
@@ -554,7 +576,7 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                             self.pending.append(value)
                             self.steer(_WAKE)
                             await runtime.emit("input.queued", input_id=value.id,
-                                delivery="request_boundary" if active is not None else "new_turn",
+                                delivery="request_boundary" if active is not None or runtime.suspended else "new_turn",
                                 source=value.source, call_id=value.call_id)
                     elif kind == "bundle_turn":
                         await active
@@ -588,8 +610,9 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                         # never replay the previous prompt or completed tools.
                         pending = [command for command in [*self.pending, *runtime.pending_steering]
                                    if command.target_generation_id == runtime.generation['id']
-                                   or (command.target_generation_id is None and command.kind in {"user", "steer"})]
-                        if (pending and not runtime.pause_epoch and not runtime.stop_requested
+                                   or (command.target_generation_id is None and
+                                       (command.kind in {"user", "steer"} or runtime.pause_epoch))]
+                        if (pending and not runtime.stop_requested
                                 and not coordinator.cancellation.is_cancelled and not self._budget_exhausted):
                             active = asyncio.create_task(turn(pending[0], continuation=True))
                             completion_deferred = False
