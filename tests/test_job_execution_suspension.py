@@ -66,6 +66,29 @@ class Children:
         coordinator.register_capability("execution.suspension", SimpleNamespace(
             requested=owner.requested, checkpoint=checkpoint))
         coordinator.register_capability("execution.resume", owner.claim)
+        def check_frame(frame):
+            owner.check()
+            boundary = json.loads((child_root / "boundary.json").read_text())
+            if (not owner.requested() or self.runtime.stop_requested
+                    or acknowledged != frame or boundary["continuation"] != frame):
+                raise ValueError("Child did not acknowledge this invocation's native pause")
+
+        class FiniteExecution:
+            """Fixture host captures native suspension before Core's string boundary."""
+            def __init__(self, original):
+                self.original, self.suspended = original, None
+
+            def __getattr__(self, name):
+                return getattr(self.original, name)
+
+            async def execute(self, *args, **kwargs):
+                try:
+                    return await self.original.execute(*args, **kwargs)
+                except ExecutionSuspended as suspended:
+                    check_frame(suspended.continuation)
+                    self.suspended = json.loads(json.dumps(suspended.continuation))
+                    return ""  # Private return to Core; consumed before delegate completion.
+
         try:
             if resume:
                 boundary = json.loads((child_root / "boundary.json").read_text())
@@ -73,12 +96,15 @@ class Children:
                 result = await coordinator.get("orchestrator").resume(boundary["continuation"], context,
                     coordinator.get("providers"), coordinator.get("tools"), coordinator.hooks, coordinator)
             else:
+                execution = FiniteExecution(coordinator.get("orchestrator"))
+                await coordinator.mount("orchestrator", execution)
                 result = await session.execute(instruction)
-        except ExecutionSuspended:
-            # Native type propagation is necessary but not sufficient: this
-            # run must also have acknowledged the exact child checkpoint.
-            if acknowledged is None:
-                raise
+                if execution.suspended is not None:
+                    check_frame(execution.suspended)
+                    raise ExecutionSuspended(execution.suspended)
+        except ExecutionSuspended as suspended:
+            # The same current acknowledgement is required on direct native resume.
+            check_frame(suspended.continuation)
             paused = {"session_id": identity, "frame_id": acknowledged["id"]}
         finally:
             try:

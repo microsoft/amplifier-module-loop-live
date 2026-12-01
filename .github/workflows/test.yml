@@ -6,11 +6,11 @@ on:
 permissions:
   contents: read
 env:
-  CORE_CANDIDATE: git+https://github.com/microsoft/amplifier-core@80053e56bf14f1691fbdee6e657a3c6155060c46
+  CORE_VERSION: '2.0.2'
   # Qualify native suspension and waiting compaction against this exact engine.
   LOOP_STREAMING_CANDIDATE: git+https://github.com/microsoft/amplifier-module-loop-streaming@5022b3c8f1fe767309c7c165dc252ea5473a8938
   CONTEXT_MANAGED_CANDIDATE: git+https://github.com/microsoft/amplifier-bundle-context-managed@d04fae3049b7fa7da47eb0e0271c0bf06669cb62#subdirectory=modules/context-managed
-  FOUNDATION_CANDIDATE: git+https://github.com/microsoft/amplifier-foundation@b00b09672b09b30f68855513de4b89db2c6d3dba
+  FOUNDATION_CANDIDATE: git+https://github.com/microsoft/amplifier-foundation@f67e7093b240b3fb715b9602664ad604177ab80d
 jobs:
   test:
     strategy:
@@ -27,14 +27,14 @@ jobs:
       - run: uv sync --locked --group dev
       - name: Resolve current Amplifier sources
         run: |
-          uv pip install --python .venv/bin/python --upgrade \
-            "amplifier-core @ $CORE_CANDIDATE" \
+          uv pip install --python .venv/bin/python --upgrade --only-binary amplifier-core \
+            "amplifier-core==$CORE_VERSION" \
             'amplifier-module-loop-streaming @ git+https://github.com/microsoft/amplifier-module-loop-streaming@main' \
             'amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main'
           uv pip install --python .venv/bin/python --no-deps \
             "amplifier-module-loop-streaming @ $LOOP_STREAMING_CANDIDATE"
           .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
-          .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-core").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["CORE_CANDIDATE"].rsplit("@", 1)[1]'
+          .venv/bin/python -c 'import importlib.metadata as m, os; import amplifier_core._engine; assert m.version("amplifier-core") == os.environ["CORE_VERSION"]'
       - name: Require the actual delegate continuation owner
         run: |
           uv pip install --python .venv/bin/python \
@@ -45,6 +45,8 @@ jobs:
           expected = os.environ["FOUNDATION_CANDIDATE"].rsplit("@", 1)[1]
           for name in ("amplifier-foundation", "amplifier-module-tool-delegate"):
               assert json.loads(m.distribution(name).read_text("direct_url.json"))["vcs_info"]["commit_id"] == expected
+          import amplifier_core._engine
+          assert m.version("amplifier-core") == os.environ["CORE_VERSION"]
           PYTHON
       - name: Require the exact managed Context and waiting integration
         run: |
@@ -63,11 +65,11 @@ jobs:
       - name: Check installed wheel without application adapters
         run: |
           uv venv "$RUNNER_TEMP/loop-live-smoke"
-          uv pip install --python "$RUNNER_TEMP/loop-live-smoke/bin/python" dist/*.whl \
-            "amplifier-core @ $CORE_CANDIDATE"
+          uv pip install --python "$RUNNER_TEMP/loop-live-smoke/bin/python" --only-binary amplifier-core dist/*.whl \
+            "amplifier-core==$CORE_VERSION"
           uv pip install --python "$RUNNER_TEMP/loop-live-smoke/bin/python" --no-deps \
             "amplifier-module-loop-streaming @ $LOOP_STREAMING_CANDIDATE"
-          "$RUNNER_TEMP/loop-live-smoke/bin/python" -I -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
+          "$RUNNER_TEMP/loop-live-smoke/bin/python" -I -c 'import importlib.metadata as m, json, os; import amplifier_core._engine; assert m.version("amplifier-core") == os.environ["CORE_VERSION"]; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/loop-live-smoke/bin/python" -I -c 'from amplifier_module_loop_live import mount; from amplifier_module_loop_live.runtime import Runtime, Input; import sys; assert not any(name.startswith(("amplifier_app_cli", "amplifier_loop_live_cli", "amplifier_live", "amplifier_web")) for name in sys.modules)'
   windows-job-ledger:
@@ -185,8 +187,8 @@ jobs:
       - run: uv sync --locked --group dev
       - name: Resolve current Amplifier sources and optional provider
         run: |
-          uv pip install --python .venv/bin/python --upgrade \
-            "amplifier-core @ $CORE_CANDIDATE" \
+          uv pip install --python .venv/bin/python --upgrade --only-binary amplifier-core \
+            "amplifier-core==$CORE_VERSION" \
             'amplifier-module-loop-streaming @ git+https://github.com/microsoft/amplifier-module-loop-streaming@main' \
             'amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main' \
             'amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main'
@@ -195,11 +197,11 @@ jobs:
           .venv/bin/python -c 'import importlib.metadata as m, json, os; assert json.loads(m.distribution("amplifier-module-loop-streaming").read_text("direct_url.json"))["vcs_info"]["commit_id"] == os.environ["LOOP_STREAMING_CANDIDATE"].rsplit("@", 1)[1]'
       - name: Require the native provider and verify adapter boundaries offline
         run: |
-          uv run --no-sync python -c 'from amplifier_module_provider_openai.native import NativeResponsesProvider'
+          uv run --no-sync python -c 'import importlib.metadata as m, os; import amplifier_core._engine; assert m.version("amplifier-core") == os.environ["CORE_VERSION"]; from amplifier_module_provider_openai.native import NativeResponsesProvider'
           uv run --no-sync pytest -q tests/test_native_provider_adapter.py tests/test_native_history_options.py tests/test_native_provider_budget_compatibility.py tests/test_native_job_attribution.py tests/test_native_adapter_fallback.py tests/test_image_budget.py
       - name: Exercise the real optional Context error boundary offline
         run: |
           uv pip install --python .venv/bin/python \
             'amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@main#subdirectory=modules/context-managed'
-          uv run --no-sync python -c 'from amplifier_module_context_managed.boundary import BoundaryContextManager'
+          uv run --no-sync python -c 'import importlib.metadata as m, os; import amplifier_core._engine; assert m.version("amplifier-core") == os.environ["CORE_VERSION"]; from amplifier_module_context_managed.boundary import BoundaryContextManager'
           uv run --no-sync pytest -q tests/test_failures.py

@@ -99,8 +99,9 @@ refusals and native resume refusals. `tests/test_job_execution_suspension.py`
 also mounts the actual delegate and native child loop, preserves a completed
 parallel sibling, and exercises job claims, Cancel and teardown races. These
 fixtures do not prove an application's durable storage, live providers or
-operating-system handoff. They require the exact Core candidate selected in CI,
-which preserves typed native suspension through its public execute boundary.
-The fixture's child owner also requires its freshly acknowledged native frame
-and completed owned execution teardown; a typed exception or an earlier disk
-record alone is insufficient.
+operating-system handoff. They use published binary Core 2.0.2. The fixture's
+finite child host captures the native suspension at the mounted orchestrator
+boundary and verifies this invocation's acknowledged frame while Core retains
+its normal `session.execute` lifecycle. The host consumes that held outcome
+before publishing delegate completion. It also requires completed owned child
+teardown; a typed exception or an earlier disk record alone is insufficient.
