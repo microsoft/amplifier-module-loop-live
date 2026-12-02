@@ -29,6 +29,9 @@ Loop-live additionally uses:
 - `live.suspended_execution`: that acknowledged envelope on a fresh mount.
   Supply the matching canonical history before starting the root with an empty
   prompt. Restoration starts no model request or tool.
+- Optional `live.resume(envelope)`: the same host owner claims a checkpoint
+  between turns once, before any child or queued turn resumes. Hosts without this
+  callback retain root-turn suspension only. This is not a second resume store.
 
 `Runtime.request_pause(id)` holds further execution. Legitimate new input and
 steering remain accepted by the existing queues, during both the pause request
@@ -39,9 +42,17 @@ Only then does `session.suspended` confirm the boundary. If either save fails,
 no further model request or tool starts and no successful suspension is reported.
 A native frame alone, without an acknowledged live envelope, is not permission
 to reconstruct a root. A turn that finishes normally without pending input keeps
-its ordinary completion and has no continuation to replay. When accepted input
-requires the normal next turn, that turn pauses at its first native boundary
-before dispatch, retaining the same generation.
+its ordinary completion and has no continuation to replay. With `live.resume`,
+remaining jobs and queued inputs can pause between turns: the live envelope has
+`generation: null`, `turn: null`, and a `boundary` containing history and loop
+configuration fingerprints. There is no synthetic parent turn. The native loop
+checks these fingerprints and the original paused-job references before and after
+host admission; the host also verifies its writer, Stop authority and mounted
+runtime, and durably consumes the envelope before returning `True`. A missing or
+lost acknowledgement resumes nothing. A later child report or queued input is an
+ordinary new turn. When accepted input requires continuation of the still-active
+turn, that turn pauses at its first native boundary before dispatch, retaining the
+same generation.
 
 After `session.suspended`, `release_paused(id)` closes with status `paused`,
 without reporting a finished or detached generation or rewriting its history.
@@ -80,8 +91,8 @@ teardown; a detached child or an accepted cancellation request is not proof.
 On a suspended mount, open the same JobStore without running `recover()` against
 the exact saved transcript: ordinary recovery may reconcile results and change
 the history witness. Restoration verifies the paused job references and starts
-nothing. After native parent resume admission and revalidation, the existing
-job executor consumes each paused row before scheduling the original tool's
+nothing. After native parent resume admission, or the explicit between-turn
+live-envelope admission, and revalidation, the existing job executor consumes each paused row before scheduling the original tool's
 continuation. A subsequent process loss is uncertainty, never automatic replay.
 
 The real Foundation delegate owns the original child/call attribution, remaining
@@ -105,3 +116,17 @@ boundary and verifies this invocation's acknowledged frame while Core retains
 its normal `session.execute` lifecycle. The host consumes that held outcome
 before publishing delegate completion. It also requires completed owned child
 teardown; a typed exception or an earlier disk record alone is insufficient.
+
+Between-turn qualification also finishes a real parent while its delegated child
+is active, releases/remounts the loop, and resumes the child once without another
+parent request. It covers accepted queued input, duplicate Resume, refused or
+consumed claims, changed history/configuration/job ownership and Cancel during
+admission. Native parent failure already closes this loop and settles its owned
+jobs; independently persistent host children need their own qualification and are
+not made resumable by this envelope extension.
+
+History checking is linear in the admitted parent's transcript bytes. Capture
+fingerprints history once; resume fingerprints immediately before and after the
+asynchronous host claim. Restoration itself starts no execution and does not
+repeat that scan. The focused test counts these passes independently of child
+count while preserving refusal of changed history at either claim boundary.

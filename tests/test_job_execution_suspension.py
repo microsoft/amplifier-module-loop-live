@@ -150,7 +150,7 @@ class Children:
         return True
 
 
-async def start(root, provider, child_provider, effect, counts, *, restored=False, root_effect=None):
+async def start(root, provider, child_provider, effect, counts, *, restored=False, root_effect=None, between_turns=False):
     root = Path(root)
     runtime = Runtime(session_id="original-parent")
     session = AmplifierSession({"session": {
@@ -176,6 +176,8 @@ async def start(root, provider, child_provider, effect, counts, *, restored=Fals
             "session.suspension": children, "session.execution_resume": children.resume,
             "session.cancel": children.cancel}.items():
         coordinator.register_capability(key, value)
+    if between_turns:
+        coordinator.register_capability("live.resume", owner.claim_live)
     completions = []
     async def completed(event, data):
         completions.append(data)
@@ -484,5 +486,179 @@ async def test_foreground_delegate_keeps_completed_parallel_sibling_through_remo
         assert counts == {"spawn": 1, "resume": 1}
         await provider.reply("parent completed")
         await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+    finally:
+        await finish(state)
+
+
+async def finished_parent(state, provider, child_provider, *, pause_at_completion=False):
+    await state.runtime.submit(Input("user", "parent original", id="original-input"))
+    await provider.request()
+    await provider.reply(calls=[ToolCall(id="original-call", name="delegate", arguments={
+        "agent": "worker", "instruction": "child original", "context_depth": "none", "async": True})])
+    await provider.request()
+    await child_provider.request()
+    if pause_at_completion:
+        async def checkpoint():
+            await state.runtime.request_pause("between-turns")
+        state.session.coordinator.register_capability("live.checkpoint", checkpoint)
+    await provider.reply("parent finished")
+    finished = await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+    assert state.runtime.generation is None and finished["active_job_ids"]
+    return finished
+
+
+@pytest.mark.parametrize("pause_at_completion", [False, True])
+async def test_finished_parent_pauses_and_resumes_only_its_original_child(tmp_path, pause_at_completion, monkeypatch):
+    from amplifier_module_loop_live import suspension
+    fingerprint, history_reads = suspension.fingerprint, []
+    def observed(value):
+        if isinstance(value, list):
+            history_reads.append(len(value))
+        return fingerprint(value)
+    monkeypatch.setattr(suspension, 'fingerprint', observed)
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts, between_turns=True)
+    try:
+        finished = await finished_parent(state, provider, child_provider,
+                                         pause_at_completion=pause_at_completion)
+        await state.runtime.request_pause("between-turns")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        envelope = json.loads((tmp_path / "live.json").read_text())
+        assert len(history_reads) == 1  # Capture once, independently of child count.
+        assert envelope["generation"] is None and envelope["turn"] is None
+        assert len(envelope["jobs"]) == 1
+        assert effect.count == 0 and counts == {"spawn": 1, "resume": 0}
+        assert provider.requests.empty() and not state.children.active
+        await state.runtime.release_paused("between-turns")
+        await asyncio.wait_for(state.task, 3)
+    finally:
+        await finish(state)
+    state = await start(tmp_path, provider, child_provider, effect, counts,
+                        restored=True, between_turns=True)
+    try:
+        assert state.runtime.generation is None and provider.requests.empty()
+        assert len(history_reads) == 1  # An inert restored mount needs no history scan.
+        await state.runtime.resume_paused("between-turns")
+        await state.runtime.resume_paused("between-turns")  # Duplicate control cannot dispatch twice.
+        child_request = await child_provider.request()
+        assert str(child_request.messages).count("child original") == 1
+        assert effect.count == 1 and counts == {"spawn": 1, "resume": 1}
+        assert provider.requests.empty()
+        assert len(history_reads) == 3  # Fresh validation before and after claim.
+        assert not any(e["type"].startswith("generation.") for e in state.runtime.events)
+        await child_provider.reply("child completed")
+        request = await provider.request()
+        assert str(request.messages).count("parent original") == 1
+        assert "child completed" in str(request.messages)
+        await provider.reply("new report turn")
+        report = await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        assert report["generation_id"] != finished["generation_id"]
+        assert "original-input" not in report["input_ids"]
+        assert len(state.completions) == 1
+        assert counts == {"spawn": 1, "resume": 1} and effect.count == 1
+    finally:
+        await finish(state)
+
+
+async def test_between_turn_pause_requires_explicit_host_envelope_admission(tmp_path):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts)
+    try:
+        await finished_parent(state, provider, child_provider)
+        with pytest.raises(RuntimeError, match="does not support suspension"):
+            await state.runtime.request_pause("unsupported")
+        assert state.runtime.pause_epoch is None
+        assert not (tmp_path / "live.json").exists()
+    finally:
+        await finish(state)
+
+
+@pytest.mark.parametrize("change", ["refusal", "consumed", "history-before", "history-during",
+                                    "config-before", "config-during", "jobs-during", "cancel-during"])
+async def test_between_turn_admission_refusal_and_changed_binding_resume_nothing(tmp_path, change):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts, between_turns=True)
+    try:
+        await finished_parent(state, provider, child_provider)
+        await state.runtime.request_pause("held")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        if change == "refusal":
+            state.owner.admit = False
+        elif change == "consumed":
+            (tmp_path / "claimed-live-held").write_text("consumed")
+        elif change == "history-before":
+            await state.owner.context.set_messages([])
+        elif change == "config-before":
+            state.loop.config["max_iterations"] = 1
+        else:
+            original = state.owner.claim_live
+            async def claim(envelope):
+                accepted = await original(envelope)
+                if change == "history-during":
+                    await state.owner.context.set_messages([])
+                elif change == "config-during":
+                    state.loop.config["max_iterations"] = 1
+                elif change == "jobs-during":
+                    state.ledger.rows["original-call"]["job_id"] = "different-job"
+                else:
+                    await state.runtime.submit(Input("stop", target="cancel", id="cancel"))
+                return accepted
+            state.session.coordinator.register_capability("live.resume", claim)
+        await state.runtime.resume_paused("held")
+        if change == "cancel-during":
+            await asyncio.wait_for(state.task, 3)
+            assert state.runtime.events[-1]["status"] == "cancelled"
+            assert len(state.children.cancelled) == 1
+        else:
+            with pytest.raises((RuntimeError, ValueError)):
+                await asyncio.wait_for(state.task, 3)
+        assert counts == {"spawn": 1, "resume": 0} and effect.count == 0
+        assert provider.requests.empty() and child_provider.requests.empty()
+    finally:
+        await finish(state)
+
+
+async def test_between_turn_queued_input_survives_release_and_remount(tmp_path):
+    provider, child_provider, effect = Provider(), Provider(), Effect()
+    counts = {"spawn": 0, "resume": 0}
+    state = await start(tmp_path, provider, child_provider, effect, counts, between_turns=True)
+    try:
+        finished = await finished_parent(state, provider, child_provider)
+        await state.runtime.request_pause("held")
+        await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
+        await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        await state.runtime.submit(Input("user", "next original input", id="next-input"))
+        await state.runtime.release_paused("held")
+        await asyncio.wait_for(state.task, 3)
+        assert provider.requests.empty()
+        envelope = json.loads((tmp_path / "live.json").read_text())
+        assert [row["id"] for row in envelope["pending"]] == ["next-input"]
+        assert envelope["generation"] is None and envelope["turn"] is None
+    finally:
+        await finish(state)
+    state = await start(tmp_path, provider, child_provider, effect, counts,
+                        restored=True, between_turns=True)
+    try:
+        await state.runtime.resume_paused("held")
+        await child_provider.request()
+        request = await provider.request()
+        assert str(request.messages).count("parent original") == 1
+        assert str(request.messages).count("next original input") == 1
+        delivered = await state.runtime.wait_for(lambda e: e["type"] == "input.delivered", 3)
+        assert delivered["input_id"] == "next-input"
+        assert delivered["generation_id"] != finished["generation_id"]
+        assert counts == {"spawn": 1, "resume": 1} and effect.count == 1
+        await provider.reply("next turn completed")
+        next_finished = await state.runtime.wait_for(lambda e: e["type"] == "generation.finished", 3)
+        await child_provider.reply("child completed")
+        await provider.request()
+        await provider.reply("child report completed")
+        await state.runtime.wait_for(lambda e: e["type"] == "generation.finished"
+                                    and e["sequence"] > next_finished["sequence"], 3)
     finally:
         await finish(state)

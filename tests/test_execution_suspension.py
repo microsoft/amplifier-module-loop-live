@@ -91,6 +91,18 @@ class Owner:
         if not self.live_ack:
             return False
         (self.root / "live.json").write_text(json.dumps(envelope))
+        if envelope["turn"] is None:
+            (self.root / "boundary.json").write_text(json.dumps({
+                "messages": await self.context.get_messages()}))
+        return True
+
+    async def claim_live(self, envelope):
+        self.check()
+        claimed = self.root / ("claimed-live-" + envelope["epoch"])
+        if (claimed.exists() or self.runtime.stop_requested or not self.admit
+                or json.loads((self.root / "live.json").read_text()) != envelope):
+            return False
+        claimed.write_text("consumed")
         return True
 
     async def claim(self, frame):
