@@ -508,7 +508,14 @@ async def finished_parent(state, provider, child_provider, *, pause_at_completio
 
 
 @pytest.mark.parametrize("pause_at_completion", [False, True])
-async def test_finished_parent_pauses_and_resumes_only_its_original_child(tmp_path, pause_at_completion):
+async def test_finished_parent_pauses_and_resumes_only_its_original_child(tmp_path, pause_at_completion, monkeypatch):
+    from amplifier_module_loop_live import suspension
+    fingerprint, history_reads = suspension.fingerprint, []
+    def observed(value):
+        if isinstance(value, list):
+            history_reads.append(len(value))
+        return fingerprint(value)
+    monkeypatch.setattr(suspension, 'fingerprint', observed)
     provider, child_provider, effect = Provider(), Provider(), Effect()
     counts = {"spawn": 0, "resume": 0}
     state = await start(tmp_path, provider, child_provider, effect, counts, between_turns=True)
@@ -519,6 +526,7 @@ async def test_finished_parent_pauses_and_resumes_only_its_original_child(tmp_pa
         await child_provider.reply(calls=[ToolCall(id="child-effect", name="effect", arguments={})])
         await state.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
         envelope = json.loads((tmp_path / "live.json").read_text())
+        assert len(history_reads) == 1  # Capture once, independently of child count.
         assert envelope["generation"] is None and envelope["turn"] is None
         assert len(envelope["jobs"]) == 1
         assert effect.count == 0 and counts == {"spawn": 1, "resume": 0}
@@ -531,12 +539,14 @@ async def test_finished_parent_pauses_and_resumes_only_its_original_child(tmp_pa
                         restored=True, between_turns=True)
     try:
         assert state.runtime.generation is None and provider.requests.empty()
+        assert len(history_reads) == 1  # An inert restored mount needs no history scan.
         await state.runtime.resume_paused("between-turns")
         await state.runtime.resume_paused("between-turns")  # Duplicate control cannot dispatch twice.
         child_request = await child_provider.request()
         assert str(child_request.messages).count("child original") == 1
         assert effect.count == 1 and counts == {"spawn": 1, "resume": 1}
         assert provider.requests.empty()
+        assert len(history_reads) == 3  # Fresh validation before and after claim.
         assert not any(e["type"].startswith("generation.") for e in state.runtime.events)
         await child_provider.reply("child completed")
         request = await provider.request()

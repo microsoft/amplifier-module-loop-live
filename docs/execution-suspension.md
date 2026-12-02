@@ -124,3 +124,9 @@ consumed claims, changed history/configuration/job ownership and Cancel during
 admission. Native parent failure already closes this loop and settles its owned
 jobs; independently persistent host children need their own qualification and are
 not made resumable by this envelope extension.
+
+History checking is linear in the admitted parent's transcript bytes. Capture
+fingerprints history once; resume fingerprints immediately before and after the
+asynchronous host claim. Restoration itself starts no execution and does not
+repeat that scan. The focused test counts these passes independently of child
+count while preserving refusal of changed history at either claim boundary.

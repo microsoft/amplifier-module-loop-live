@@ -421,9 +421,9 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                     raise ValueError("This mount cannot restore the suspended root execution")
                 from .suspension import restore
                 restore(self, restored)
-                if runtime.generation is None:
-                    from .suspension import validate_boundary
-                    await validate_boundary(self, runtime.suspended)
+                # Restoration admits no execution. As with a streaming frame,
+                # validate history immediately before and after the host claim,
+                # not once more while mounting an inert suspended owner.
             await runtime.emit("session.ready", mode="configured_bundle", native=bool(native),
                 steering="native" if native else "request_boundary", async_tools="native" if native else "delegate_job_handles" if
                 self.config.get("background_delegate") else "none",
