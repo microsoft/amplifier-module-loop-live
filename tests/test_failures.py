@@ -305,6 +305,7 @@ async def test_summary_pause_keeps_cause_and_input_identity_without_replay(code,
 @pytest.mark.parametrize('module, error_name', [
     ('amplifier_module_provider_openai._token_count', 'TokenCountError'),
     ('amplifier_module_provider_anthropic', 'TokenCountError'),
+    ('amplifier_module_provider_gemini', 'TokenCountError'),
     ('amplifier_module_loop_streaming', 'RequestMeasurementUnavailable'),
 ])
 def test_token_count_failure_has_safe_diagnostic_without_generation_retry(module, error_name):
@@ -318,6 +319,33 @@ def test_token_count_failure_has_safe_diagnostic_without_generation_retry(module
     assert result['error_stage'] == 'context_preparation'
     assert result['retryable'] is True and error.retryable is False
     assert result['count_failure'] == {k: v for k, v in error.count_failure.items() if k != 'body'}
+    assert 'SECRET' not in json.dumps(result) and 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('category, expected_retryable', [
+    ('connection', True),
+    ('timeout', True),
+    ('rate_limit', True),
+    ('service', True),
+    ('authentication', False),
+    ('permission', False),
+    ('invalid_request', False),
+    ('invalid_response', False),
+])
+def test_gemini_token_count_categories_preserve_retryability_and_scrub_extras(category, expected_retryable):
+    from amplifier_core.llm_errors import LLMError
+    cls = type('TokenCountError', (LLMError,), {'__module__': 'amplifier_module_provider_gemini'})
+    error = cls('private gemini payload', provider='gemini', retryable=False)
+    error.count_failure = {'category': category, 'retryable': True, 'attempts': 3, 'extra': 'SECRET'}
+    result = turn_failure(error)
+    assert result['error_category'] == 'context_measurement'
+    assert result['error_stage'] == 'context_preparation'
+    assert result['retryable'] is expected_retryable
+    assert result['count_failure'] == {
+        'category': category,
+        'retryable': expected_retryable,
+        'attempts': 3,
+    }
     assert 'SECRET' not in json.dumps(result) and 'private' not in json.dumps(result)
 
 

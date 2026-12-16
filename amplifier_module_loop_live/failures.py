@@ -49,6 +49,7 @@ def count_diagnostic(error):
     if (type(error).__module__, type(error).__name__) not in {
             ('amplifier_module_provider_openai._token_count', 'TokenCountError'),
             ('amplifier_module_provider_anthropic', 'TokenCountError'),
+            ('amplifier_module_provider_gemini', 'TokenCountError'),
             ('amplifier_module_loop_streaming', 'RequestMeasurementUnavailable')}:
         return None
     value = getattr(error, 'count_failure', None)
