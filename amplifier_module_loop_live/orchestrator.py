@@ -571,61 +571,70 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                                 job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
                                 reason="owned_jobs_unsettled")
                     elif kind == "input":
-                        runtime.queued_inputs -= 1
-                        if value.kind == "stop":
-                            status = "cancelled" if value.target=="cancel" or active or runtime.suspended or self._active_jobs() else "completed"
-                            break
-                        if value.kind == "cancel_job":
-                            self._validate_input_activation(value)
-                            job = self.jobs.get(value.target)
-                            if job and job.get("status") == "paused":
-                                try:
-                                    await self.cancel_paused_job(job)
-                                except Exception as exc:
-                                    await runtime.emit("command.rejected", input_id=value.id,
-                                        reason="cancellation_unconfirmed", error_type=type(exc).__name__)
-                            elif job and not job["task"].done():
-                                self.cancel_job(job)
-                                await runtime.emit("job.cancel_requested", job_id=value.target)
-                            else:
-                                await runtime.emit("command.rejected", input_id=value.id, reason="no_active_job")
-                        else:
-                            idle = False
-                            if runtime.stop_requested:
-                                await self._hold_input(value, "session-stopping")
-                                continue
-                            if value.kind == "service":
-                                await runtime.emit("observation.received", input_id=value.id,
-                                                   source=value.source, text=value.text)
-                            if value.target_generation_id is not None:
-                                if active is None or not runtime.generation or runtime.generation["id"] != value.target_generation_id:
-                                    await runtime.emit("steering.held", input_id=value.id,
-                                        target_generation_id=value.target_generation_id, reason="generation-ended")
-                                    continue
-                                await runtime.emit("steering.accepted", input_id=value.id,
-                                    target_generation_id=value.target_generation_id, delivery="request_boundary")
-                            # Multimodal updates enter through the normal Amplifier
-                            # message serializer at the next request boundary.
-                            if (native and active is not None and not active.done()
-                                    and not value.attachments and not self.pending
-                                    and not runtime.pending_steering and not self._boundary_pending):
+                        counted = True
+                        try:
+                            if value.kind == "stop":
+                                status = "cancelled" if value.target=="cancel" or active or runtime.suspended or self._active_jobs() else "completed"
+                                break
+                            if value.kind == "cancel_job":
                                 self._validate_input_activation(value)
-                                try:
-                                    native_owned = await native.steer_live(value)
-                                    if native_owned is not True and native_owned is not False:
-                                        raise RuntimeError("Native steering returned no definitive ownership disposition")
-                                except BaseException:
-                                    await runtime.emit("input.unknown", input_id=value.id,
-                                        delivery="native", source=value.source, call_id=value.call_id,
-                                        reason="native-injection-unconfirmed")
-                                    raise
-                                if native_owned:
+                                job = self.jobs.get(value.target)
+                                if job and job.get("status") == "paused":
+                                    try:
+                                        await self.cancel_paused_job(job)
+                                    except Exception as exc:
+                                        await runtime.emit("command.rejected", input_id=value.id,
+                                            reason="cancellation_unconfirmed", error_type=type(exc).__name__)
+                                elif job and not job["task"].done():
+                                    self.cancel_job(job)
+                                    await runtime.emit("job.cancel_requested", job_id=value.target)
+                                else:
+                                    await runtime.emit("command.rejected", input_id=value.id, reason="no_active_job")
+                            else:
+                                idle = False
+                                if runtime.stop_requested:
+                                    await self._hold_input(value, "session-stopping")
                                     continue
-                            self.pending.append(value)
-                            self.steer(_WAKE)
-                            await runtime.emit("input.queued", input_id=value.id,
-                                delivery="request_boundary" if runtime.generation is not None else "new_turn",
-                                source=value.source, call_id=value.call_id)
+                                if value.kind == "service":
+                                    await runtime.emit("observation.received", input_id=value.id,
+                                                       source=value.source, text=value.text)
+                                if value.target_generation_id is not None:
+                                    if active is None or not runtime.generation or runtime.generation["id"] != value.target_generation_id:
+                                        await runtime.emit("steering.held", input_id=value.id,
+                                            target_generation_id=value.target_generation_id, reason="generation-ended")
+                                        continue
+                                    await runtime.emit("steering.accepted", input_id=value.id,
+                                        target_generation_id=value.target_generation_id, delivery="request_boundary")
+                                # Multimodal updates enter through the normal Amplifier
+                                # message serializer at the next request boundary.
+                                if (native and active is not None and not active.done()
+                                        and not value.attachments and not self.pending
+                                        and not runtime.pending_steering and not self._boundary_pending):
+                                    self._validate_input_activation(value)
+                                    try:
+                                        native_owned = await native.steer_live(value)
+                                        if native_owned is not True and native_owned is not False:
+                                            raise RuntimeError("Native steering returned no definitive ownership disposition")
+                                    except BaseException:
+                                        await runtime.emit("input.unknown", input_id=value.id,
+                                            delivery="native", source=value.source, call_id=value.call_id,
+                                            reason="native-injection-unconfirmed")
+                                        raise
+                                    if native_owned:
+                                        continue
+                                # Keep queued_inputs non-zero across pre-handoff awaits
+                                # so host idle/park/retire checks never see a dropped
+                                # input before it enters self.pending.
+                                self.pending.append(value)
+                                runtime.queued_inputs -= 1
+                                counted = False
+                                self.steer(_WAKE)
+                                await runtime.emit("input.queued", input_id=value.id,
+                                    delivery="request_boundary" if runtime.generation is not None else "new_turn",
+                                    source=value.source, call_id=value.call_id)
+                        finally:
+                            if counted:
+                                runtime.queued_inputs -= 1
                     elif kind == "bundle_turn":
                         await active
                         result, error = value
