@@ -478,233 +478,242 @@ class BundleLiveOrchestrator(StreamingOrchestrator):
                 else:
                     event = await runtime.inbox.get()
                 kind, value = event
-                if kind == "child_event":
-                    # Public status is observation, not admission to execute or
-                    # persist. A late/tokenless status must not poison this
-                    # owner's task-local activation or a completed generation.
-                    await runtime.emit("child.updated", **value)
-                    if value.get("event") != "session.closed":
-                        continue
-                if kind == "bundle_persistence_error":
-                    await runtime.emit("persistence.failed", error_type=value)
-                    raise RuntimeError("Job evidence could not be saved; inspect state before continuing")
-                activation = coordinator.get_capability("live.activation")
-                activation_token = None
-                captured = getattr(event, "activation", None)
-                if activation and not (kind == "input" and value.kind == "stop"):
-                    # Effectful callbacks retain their producer's epoch. Never
-                    # substitute the current owner's token for missing/stale work.
-                    try:
-                        activation_token = activation.bind(captured)
-                    except Exception as exc:
-                        # Dequeue is not delivery. Keep the rejected callback's
-                        # identity observable without applying its result or
-                        # borrowing this execution's valid token.
-                        identity = {}
-                        if kind == "input":
-                            identity["input_id"] = value.id
-                        elif kind in {"child_report", "child_event"}:
-                            identity = {"child_session_id": value.get("sessionId"),
-                                        "call_id": value.get("callId"), "report_index": value.get("reports")}
-                        elif kind == "bundle_job":
-                            identity = {"job_id": value[0],
-                                        "call_id": self.jobs.get(value[0], {}).get("call_id")}
-                        try:
-                            await runtime.emit("command.rejected", callback_kind=kind,
-                                reason="invalid_activation", delivery="not_admitted", outcome="unknown", **identity)
-                        except Exception as notice_error:
-                            exc.add_note("Callback rejection observation failed: " + type(notice_error).__name__)
-                        raise
+                input_counted = kind == "input"
                 try:
-                    if (kind in {"execution_release", "execution_resume"}
-                            and value == runtime.pause_epoch and not runtime.stop_requested
-                            and (not runtime.pause_ready or not runtime.inbox.empty())):
-                        # An input accepted after the control was queued belongs
-                        # to the same owner. Save it before fulfilling the control.
-                        paused_action = event
-                        continue
-                    if kind == "execution_pause":
-                        continue  # The native owner decides when its boundary is saved.
-                    elif kind == "execution_release":
-                        runtime._paused(value)
-                        status = "paused"
-                        break
-                    elif kind == "execution_resume":
-                        if value != runtime.pause_epoch or not runtime.pause_ready or runtime.stop_requested:
-                            await runtime.emit("session.resume_refused", epoch=value)
+                    if kind == "child_event":
+                        # Public status is observation, not admission to execute or
+                        # persist. A late/tokenless status must not poison this
+                        # owner's task-local activation or a completed generation.
+                        await runtime.emit("child.updated", **value)
+                        if value.get("event") != "session.closed":
                             continue
-                        from .suspension import bind_pending, input_from, snapshot, validate_boundary
-                        saved = runtime.suspended
-                        if runtime.generation is None:
-                            envelope = snapshot(self)
-                            await validate_boundary(self, saved, envelope["jobs"])
-                            claim = coordinator.get_capability("live.resume")
-                            if not callable(claim) or await claim(envelope) is not True:
-                                raise RuntimeError("Between-turn resume was not admitted")
-                            await validate_boundary(self, saved, envelope["jobs"])
-                            if runtime.stop_requested:
-                                continue
-                        current_activation = activation.current() if activation else None
-                        bind_pending(self, current_activation)
-                        runtime.pause_epoch, runtime.suspended, runtime.pause_ready = None, None, False
-                        if runtime.generation is None:
-                            owner_token = LIVE_OWNER.set(self)
+                    if kind == "bundle_persistence_error":
+                        await runtime.emit("persistence.failed", error_type=value)
+                        raise RuntimeError("Job evidence could not be saved; inspect state before continuing")
+                    activation = coordinator.get_capability("live.activation")
+                    activation_token = None
+                    captured = getattr(event, "activation", None)
+                    if activation and not (kind == "input" and value.kind == "stop"):
+                        # Effectful callbacks retain their producer's epoch. Never
+                        # substitute the current owner's token for missing/stale work.
+                        try:
+                            activation_token = activation.bind(captured)
+                        except Exception as exc:
+                            # Dequeue is not delivery. Keep the rejected callback's
+                            # identity observable without applying its result or
+                            # borrowing this execution's valid token.
+                            identity = {}
+                            if kind == "input":
+                                identity["input_id"] = value.id
+                            elif kind in {"child_report", "child_event"}:
+                                identity = {"child_session_id": value.get("sessionId"),
+                                            "call_id": value.get("callId"), "report_index": value.get("reports")}
+                            elif kind == "bundle_job":
+                                identity = {"job_id": value[0],
+                                            "call_id": self.jobs.get(value[0], {}).get("call_id")}
                             try:
-                                self._resume_paused_jobs(tools, hooks, coordinator)
-                            finally:
-                                LIVE_OWNER.reset(owner_token)
-                        else:
-                            command = input_from(saved["command"], current_activation)
-                            active = asyncio.create_task(turn(command, resume=saved["continuation"]))
-                        idle = False
-                        await runtime.emit("session.resuming", epoch=value)
-                    elif kind == "bundle_suspended":
-                        await active
-                        command, frame = value
-                        active = None
-                        if runtime.pause_epoch is None:
-                            raise RuntimeError("Native suspension requires a live pause request")
-                        from .suspension import input_data
-                        runtime.suspended = {"command": input_data(command), "continuation": frame}
-                        if self._active_jobs():
-                            await runtime.emit("session.pause_waiting", epoch=runtime.pause_epoch,
-                                job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
-                                reason="owned_jobs_unsettled")
-                    elif kind == "input":
-                        runtime.queued_inputs -= 1
-                        if value.kind == "stop":
-                            status = "cancelled" if value.target=="cancel" or active or runtime.suspended or self._active_jobs() else "completed"
+                                await runtime.emit("command.rejected", callback_kind=kind,
+                                    reason="invalid_activation", delivery="not_admitted", outcome="unknown", **identity)
+                            except Exception as notice_error:
+                                exc.add_note("Callback rejection observation failed: " + type(notice_error).__name__)
+                            raise
+                    try:
+                        if (kind in {"execution_release", "execution_resume"}
+                                and value == runtime.pause_epoch and not runtime.stop_requested
+                                and (not runtime.pause_ready or not runtime.inbox.empty())):
+                            # An input accepted after the control was queued belongs
+                            # to the same owner. Save it before fulfilling the control.
+                            paused_action = event
+                            continue
+                        if kind == "execution_pause":
+                            continue  # The native owner decides when its boundary is saved.
+                        elif kind == "execution_release":
+                            runtime._paused(value)
+                            status = "paused"
                             break
-                        if value.kind == "cancel_job":
-                            self._validate_input_activation(value)
-                            job = self.jobs.get(value.target)
-                            if job and job.get("status") == "paused":
-                                try:
-                                    await self.cancel_paused_job(job)
-                                except Exception as exc:
-                                    await runtime.emit("command.rejected", input_id=value.id,
-                                        reason="cancellation_unconfirmed", error_type=type(exc).__name__)
-                            elif job and not job["task"].done():
-                                self.cancel_job(job)
-                                await runtime.emit("job.cancel_requested", job_id=value.target)
-                            else:
-                                await runtime.emit("command.rejected", input_id=value.id, reason="no_active_job")
-                        else:
-                            idle = False
-                            if runtime.stop_requested:
-                                await self._hold_input(value, "session-stopping")
+                        elif kind == "execution_resume":
+                            if value != runtime.pause_epoch or not runtime.pause_ready or runtime.stop_requested:
+                                await runtime.emit("session.resume_refused", epoch=value)
                                 continue
-                            if value.kind == "service":
-                                await runtime.emit("observation.received", input_id=value.id,
-                                                   source=value.source, text=value.text)
-                            if value.target_generation_id is not None:
-                                if active is None or not runtime.generation or runtime.generation["id"] != value.target_generation_id:
-                                    await runtime.emit("steering.held", input_id=value.id,
-                                        target_generation_id=value.target_generation_id, reason="generation-ended")
+                            from .suspension import bind_pending, input_from, snapshot, validate_boundary
+                            saved = runtime.suspended
+                            if runtime.generation is None:
+                                envelope = snapshot(self)
+                                await validate_boundary(self, saved, envelope["jobs"])
+                                claim = coordinator.get_capability("live.resume")
+                                if not callable(claim) or await claim(envelope) is not True:
+                                    raise RuntimeError("Between-turn resume was not admitted")
+                                await validate_boundary(self, saved, envelope["jobs"])
+                                if runtime.stop_requested:
                                     continue
-                                await runtime.emit("steering.accepted", input_id=value.id,
-                                    target_generation_id=value.target_generation_id, delivery="request_boundary")
-                            # Multimodal updates enter through the normal Amplifier
-                            # message serializer at the next request boundary.
-                            if (native and active is not None and not active.done()
-                                    and not value.attachments and not self.pending
-                                    and not runtime.pending_steering and not self._boundary_pending):
-                                self._validate_input_activation(value)
+                            current_activation = activation.current() if activation else None
+                            bind_pending(self, current_activation)
+                            runtime.pause_epoch, runtime.suspended, runtime.pause_ready = None, None, False
+                            if runtime.generation is None:
+                                owner_token = LIVE_OWNER.set(self)
                                 try:
-                                    native_owned = await native.steer_live(value)
-                                    if native_owned is not True and native_owned is not False:
-                                        raise RuntimeError("Native steering returned no definitive ownership disposition")
-                                except BaseException:
-                                    await runtime.emit("input.unknown", input_id=value.id,
-                                        delivery="native", source=value.source, call_id=value.call_id,
-                                        reason="native-injection-unconfirmed")
-                                    raise
-                                if native_owned:
+                                    self._resume_paused_jobs(tools, hooks, coordinator)
+                                finally:
+                                    LIVE_OWNER.reset(owner_token)
+                            else:
+                                command = input_from(saved["command"], current_activation)
+                                active = asyncio.create_task(turn(command, resume=saved["continuation"]))
+                            idle = False
+                            await runtime.emit("session.resuming", epoch=value)
+                        elif kind == "bundle_suspended":
+                            await active
+                            command, frame = value
+                            active = None
+                            if runtime.pause_epoch is None:
+                                raise RuntimeError("Native suspension requires a live pause request")
+                            from .suspension import input_data
+                            runtime.suspended = {"command": input_data(command), "continuation": frame}
+                            if self._active_jobs():
+                                await runtime.emit("session.pause_waiting", epoch=runtime.pause_epoch,
+                                    job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
+                                    reason="owned_jobs_unsettled")
+                        elif kind == "input":
+                            if value.kind == "stop":
+                                status = "cancelled" if value.target=="cancel" or active or runtime.suspended or self._active_jobs() else "completed"
+                                break
+                            if value.kind == "cancel_job":
+                                self._validate_input_activation(value)
+                                job = self.jobs.get(value.target)
+                                if job and job.get("status") == "paused":
+                                    try:
+                                        await self.cancel_paused_job(job)
+                                    except Exception as exc:
+                                        await runtime.emit("command.rejected", input_id=value.id,
+                                            reason="cancellation_unconfirmed", error_type=type(exc).__name__)
+                                elif job and not job["task"].done():
+                                    self.cancel_job(job)
+                                    await runtime.emit("job.cancel_requested", job_id=value.target)
+                                else:
+                                    await runtime.emit("command.rejected", input_id=value.id, reason="no_active_job")
+                            else:
+                                idle = False
+                                if runtime.stop_requested:
+                                    await self._hold_input(value, "session-stopping")
                                     continue
-                            self.pending.append(value)
-                            self.steer(_WAKE)
-                            await runtime.emit("input.queued", input_id=value.id,
-                                delivery="request_boundary" if runtime.generation is not None else "new_turn",
-                                source=value.source, call_id=value.call_id)
-                    elif kind == "bundle_turn":
-                        await active
-                        result, error = value
-                        if error:
-                            failed_generation_id = runtime.generation["id"]
+                                if value.kind == "service":
+                                    await runtime.emit("observation.received", input_id=value.id,
+                                                       source=value.source, text=value.text)
+                                if value.target_generation_id is not None:
+                                    if active is None or not runtime.generation or runtime.generation["id"] != value.target_generation_id:
+                                        await runtime.emit("steering.held", input_id=value.id,
+                                            target_generation_id=value.target_generation_id, reason="generation-ended")
+                                        continue
+                                    await runtime.emit("steering.accepted", input_id=value.id,
+                                        target_generation_id=value.target_generation_id, delivery="request_boundary")
+                                # Multimodal updates enter through the normal Amplifier
+                                # message serializer at the next request boundary.
+                                if (native and active is not None and not active.done()
+                                        and not value.attachments and not self.pending
+                                        and not runtime.pending_steering and not self._boundary_pending):
+                                    self._validate_input_activation(value)
+                                    try:
+                                        native_owned = await native.steer_live(value)
+                                        if native_owned is not True and native_owned is not False:
+                                            raise RuntimeError("Native steering returned no definitive ownership disposition")
+                                    except BaseException:
+                                        await runtime.emit("input.unknown", input_id=value.id,
+                                            delivery="native", source=value.source, call_id=value.call_id,
+                                            reason="native-injection-unconfirmed")
+                                        raise
+                                    if native_owned:
+                                        continue
+                                # Keep queued_inputs non-zero across pre-handoff awaits
+                                # so host idle/park/retire checks never see a dropped
+                                # input before it enters self.pending.
+                                self.pending.append(value)
+                                runtime.queued_inputs -= 1
+                                input_counted = False
+                                self.steer(_WAKE)
+                                await runtime.emit("input.queued", input_id=value.id,
+                                    delivery="request_boundary" if runtime.generation is not None else "new_turn",
+                                    source=value.source, call_id=value.call_id)
+                        elif kind == "bundle_turn":
+                            await active
+                            result, error = value
+                            if error:
+                                failed_generation_id = runtime.generation["id"]
+                                runtime.steering_closed = True
+                                active = None
+                                await self._hold_anchored("generation-failed")
+                                cause, failure = error
+                                await runtime.emit("generation.failed", **failure)
+                                # The base engine owns provider-specific events. A local
+                                # context/setup failure is not evidence of provider failure.
+                                raise ManagerTurnError(failure) from cause
+                            last = result or last
+                            checkpoint = coordinator.get_capability("live.checkpoint")
+                            if checkpoint and not completion_deferred:
+                                await checkpoint()
+                            if runtime.stop_requested:
+                                status = "cancelled"
+                                break
+                            if runtime.queued_inputs and not completion_deferred:
+                                # Only defer this completion for accepted inbox input,
+                                # once: never extend it indefinitely for new callbacks.
+                                # Preserve the inputs and their producer identities.
+                                completion_deferred = True
+                                runtime.inbox.put_nowait(event)
+                                continue
+                            # Accepted input can arrive during the final response or
+                            # its checkpoint. Keep the same generation alive for it;
+                            # never replay the previous prompt or completed tools.
+                            pending = [command for command in [*self.pending, *runtime.pending_steering]
+                                       if command.target_generation_id == runtime.generation['id']
+                                       or (command.target_generation_id is None and
+                                           (command.kind in {"user", "steer"} or runtime.pause_epoch))]
+                            if (pending and not runtime.stop_requested
+                                    and not coordinator.cancellation.is_cancelled and not self._budget_exhausted):
+                                active = asyncio.create_task(turn(pending[0], continuation=True))
+                                completion_deferred = False
+                                continue
+                            # No await between the empty-queue decision and closing
+                            # admission. Later submissions fail before being accepted.
                             runtime.steering_closed = True
                             active = None
-                            await self._hold_anchored("generation-failed")
-                            cause, failure = error
-                            await runtime.emit("generation.failed", **failure)
-                            # The base engine owns provider-specific events. A local
-                            # context/setup failure is not evidence of provider failure.
-                            raise ManagerTurnError(failure) from cause
-                        last = result or last
-                        checkpoint = coordinator.get_capability("live.checkpoint")
-                        if checkpoint and not completion_deferred:
-                            await checkpoint()
-                        if runtime.stop_requested:
-                            status = "cancelled"
-                            break
-                        if runtime.queued_inputs and not completion_deferred:
-                            # Only defer this completion for accepted inbox input,
-                            # once: never extend it indefinitely for new callbacks.
-                            # Preserve the inputs and their producer identities.
-                            completion_deferred = True
-                            runtime.inbox.put_nowait(event)
-                            continue
-                        # Accepted input can arrive during the final response or
-                        # its checkpoint. Keep the same generation alive for it;
-                        # never replay the previous prompt or completed tools.
-                        pending = [command for command in [*self.pending, *runtime.pending_steering]
-                                   if command.target_generation_id == runtime.generation['id']
-                                   or (command.target_generation_id is None and
-                                       (command.kind in {"user", "steer"} or runtime.pause_epoch))]
-                        if (pending and not runtime.stop_requested
-                                and not coordinator.cancellation.is_cancelled and not self._budget_exhausted):
-                            active = asyncio.create_task(turn(pending[0], continuation=True))
-                            completion_deferred = False
-                            continue
-                        # No await between the empty-queue decision and closing
-                        # admission. Later submissions fail before being accepted.
-                        runtime.steering_closed = True
-                        active = None
-                        await self._hold_anchored("generation-completed")
-                        messages = await context.get_messages()
-                        final_message = messages[-1] if messages else {}
-                        final_content = final_message.get("content", "") if final_message.get("role") == "assistant" and not final_message.get("tool_calls") else ""
-                        if isinstance(final_content, list):
-                            final_content = "".join(block.get("text", "") for block in final_content
-                                                    if isinstance(block, dict) and block.get("type") in {"text", "output_text"})
-                        await runtime.emit("generation.finished", text=final_content if isinstance(final_content, str) else "",
-                            active_job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
-                            disposition="manager_turn_finished")
-                        # Completion never invents a parent continuation. A host
-                        # with live-envelope admission can still hold remaining
-                        # jobs and input at this real between-turn boundary.
-                        if not runtime.pause_between_turns_supported:
-                            runtime.pause_epoch = None
-                    elif kind == "bundle_job":
-                        await self._job_returned(*value, deliver=True)
-                    elif kind == "bundle_job_suspended":
-                        await self.jobs[value]["task"]
-                        if self.jobs[value].get("cancel_requested"):
-                            await self.cancel_paused_job(self.jobs[value])
-                        else:
-                            await runtime.emit("job.paused", job_id=value, call_id=self.jobs[value]["call_id"],
-                                               effects="not_rolled_back")
-                    elif kind in {"child_event", "child_report"}:
-                        command = Input("service", json.dumps(value),
-                            source="amplifier-child-lifecycle" if kind == "child_event" else "amplifier-child",
-                            activation=captured)
-                        self.pending.append(command)
-                        self.steer(_WAKE)
-                        idle = False
-                        await runtime.emit("input.queued", input_id=command.id,
-                            source=command.source, delivery="request_boundary")
+                            await self._hold_anchored("generation-completed")
+                            messages = await context.get_messages()
+                            final_message = messages[-1] if messages else {}
+                            final_content = final_message.get("content", "") if final_message.get("role") == "assistant" and not final_message.get("tool_calls") else ""
+                            if isinstance(final_content, list):
+                                final_content = "".join(block.get("text", "") for block in final_content
+                                                        if isinstance(block, dict) and block.get("type") in {"text", "output_text"})
+                            await runtime.emit("generation.finished", text=final_content if isinstance(final_content, str) else "",
+                                active_job_ids=[identity for identity, job in self.jobs.items() if not job["task"].done()],
+                                disposition="manager_turn_finished")
+                            # Completion never invents a parent continuation. A host
+                            # with live-envelope admission can still hold remaining
+                            # jobs and input at this real between-turn boundary.
+                            if not runtime.pause_between_turns_supported:
+                                runtime.pause_epoch = None
+                        elif kind == "bundle_job":
+                            await self._job_returned(*value, deliver=True)
+                        elif kind == "bundle_job_suspended":
+                            await self.jobs[value]["task"]
+                            if self.jobs[value].get("cancel_requested"):
+                                await self.cancel_paused_job(self.jobs[value])
+                            else:
+                                await runtime.emit("job.paused", job_id=value, call_id=self.jobs[value]["call_id"],
+                                                   effects="not_rolled_back")
+                        elif kind in {"child_event", "child_report"}:
+                            command = Input("service", json.dumps(value),
+                                source="amplifier-child-lifecycle" if kind == "child_event" else "amplifier-child",
+                                activation=captured)
+                            self.pending.append(command)
+                            self.steer(_WAKE)
+                            idle = False
+                            await runtime.emit("input.queued", input_id=command.id,
+                                source=command.source, delivery="request_boundary")
+                    finally:
+                        if activation and activation_token is not None:
+                            activation.reset(activation_token)
                 finally:
-                    if activation and activation_token is not None:
-                        activation.reset(activation_token)
+                    if input_counted:
+                        runtime.queued_inputs -= 1
         except asyncio.CancelledError:
             status = "cancelled"
             raise

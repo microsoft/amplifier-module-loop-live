@@ -534,3 +534,71 @@ async def test_background_delegate_followup_keeps_its_producing_owner():
                                    and event["text"] == "worker reported", 3)
         assert live.tool.calls == 1
         assert live.checkpoints == [(first, None), (first, None)]
+
+
+@pytest.mark.asyncio
+async def test_service_observation_handoff_keeps_queued_inputs_nonzero_across_await():
+    ownership = Ownership()
+    first = ownership.activate()
+    async with manager(ownership) as live:
+        loop = live.session.coordinator.get("orchestrator")
+        observed_idle = []
+        original_emit = live.runtime.emit
+
+        async def guarded_emit(event_type, **data):
+            if event_type == "observation.received":
+                # Simulate a host park/idle check yielding on observation.received
+                # before the orchestrator appends the input to loop.pending.
+                await asyncio.sleep(0)
+                idle = not (
+                    live.runtime.queued_inputs
+                    or not live.runtime.inbox.empty()
+                    or live.runtime.generation
+                    or loop.pending
+                    or loop._active_jobs()
+                )
+                observed_idle.append((idle, live.runtime.queued_inputs, len(loop.pending)))
+            return await original_emit(event_type, **data)
+
+        live.runtime.emit = guarded_emit
+        await live.runtime.submit(
+            Input("service", "external notice", source="watcher", activation=first)
+        )
+        request = await live.provider.request()
+        assert "external notice" in str(request.messages)
+        await live.provider.reply("acknowledged")
+        await live.runtime.wait_for(lambda event: event["type"] == "generation.finished", 3)
+        assert observed_idle == [(False, 1, 0)]
+        assert live.runtime.queued_inputs == 0
+        assert live.checkpoints == [(first, None)]
+
+
+@pytest.mark.asyncio
+async def test_rejected_input_producer_activation_does_not_leak_queued_inputs():
+    ownership = Ownership()
+    first = ownership.activate()
+    async with manager(ownership) as live:
+        # Submit a genuine input from a producer task whose task-local captured
+        # activation is missing (None) so activation.bind(captured) rejects it
+        # before the orchestrator enters the input handler branch.
+        token = ownership.bound.set(None)
+        try:
+            await live.runtime.submit(
+                Input("user", "stale producer input", id="stale-producer-1", activation=first)
+            )
+        finally:
+            ownership.bound.reset(token)
+        with pytest.raises(RuntimeError, match="released or superseded"):
+            await asyncio.wait_for(live.task, 3)
+        rejected = [
+            event for event in live.runtime.events
+            if event["type"] == "command.rejected"
+            and event.get("callback_kind") == "input"
+            and event.get("input_id") == "stale-producer-1"
+        ]
+        assert len(rejected) == 1
+        assert rejected[0]["reason"] == "invalid_activation"
+        assert rejected[0]["delivery"] == "not_admitted"
+        assert live.provider.requests.empty()
+        assert live.runtime.inbox.empty()
+        assert live.runtime.queued_inputs == 0
