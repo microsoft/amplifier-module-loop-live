@@ -571,3 +571,34 @@ async def test_service_observation_handoff_keeps_queued_inputs_nonzero_across_aw
         assert observed_idle == [(False, 1, 0)]
         assert live.runtime.queued_inputs == 0
         assert live.checkpoints == [(first, None)]
+
+
+@pytest.mark.asyncio
+async def test_rejected_input_producer_activation_does_not_leak_queued_inputs():
+    ownership = Ownership()
+    first = ownership.activate()
+    async with manager(ownership) as live:
+        # Submit a genuine input from a producer task whose task-local captured
+        # activation is missing (None) so activation.bind(captured) rejects it
+        # before the orchestrator enters the input handler branch.
+        token = ownership.bound.set(None)
+        try:
+            await live.runtime.submit(
+                Input("user", "stale producer input", id="stale-producer-1", activation=first)
+            )
+        finally:
+            ownership.bound.reset(token)
+        with pytest.raises(RuntimeError, match="released or superseded"):
+            await asyncio.wait_for(live.task, 3)
+        rejected = [
+            event for event in live.runtime.events
+            if event["type"] == "command.rejected"
+            and event.get("callback_kind") == "input"
+            and event.get("input_id") == "stale-producer-1"
+        ]
+        assert len(rejected) == 1
+        assert rejected[0]["reason"] == "invalid_activation"
+        assert rejected[0]["delivery"] == "not_admitted"
+        assert live.provider.requests.empty()
+        assert live.runtime.inbox.empty()
+        assert live.runtime.queued_inputs == 0
